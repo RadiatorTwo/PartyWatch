@@ -33,12 +33,14 @@ pub enum ClientEvent {
     HostEnded,
 }
 
-/// Joins a host until mpv is closed or the host ends. Dropping the future ends everything.
+/// Joins a host until mpv is closed, the host ends or `stop` completes, then closes the
+/// connection cleanly. Dropping the future also ends everything.
 pub async fn run(
     target: JoinTarget,
     relay: bool,
     mpv: &Launch,
     events: UnboundedSender<ClientEvent>,
+    stop: impl Future<Output = ()>,
 ) -> Result<()> {
     let addr = match target {
         JoinTarget::Code(_) if !relay => {
@@ -92,8 +94,13 @@ pub async fn run(
 
     let mut speed = 1.0;
     let mut first = true;
+    let mut stop = std::pin::pin!(stop);
     while player.is_alive() {
-        let Ok(host) = proto::read_msg::<State>(&mut ctl).await else {
+        let msg = tokio::select! {
+            _ = &mut stop => break,
+            msg = proto::read_msg::<State>(&mut ctl) => msg,
+        };
+        let Ok(host) = msg else {
             let _ = events.send(ClientEvent::HostEnded);
             break;
         };
@@ -128,6 +135,8 @@ pub async fn run(
             Fix::Speed(s) => speed = set_speed(&player, speed, s).await?,
         }
     }
+    tasks.shutdown().await;
+    ep.close().await;
     Ok(())
 }
 

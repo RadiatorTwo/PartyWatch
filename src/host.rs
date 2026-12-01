@@ -36,12 +36,15 @@ pub enum HostEvent {
     },
 }
 
-/// Hosts `file` until mpv is closed. Dropping the future ends everything, mpv included.
+/// Hosts `file` until mpv is closed or `stop` completes, then closes the connections
+/// cleanly so viewers notice at once. Dropping the future also ends everything, mpv
+/// included, but viewers then only notice after the QUIC idle timeout.
 pub async fn run(
     file: PathBuf,
     relay: bool,
     mpv: &Launch,
     events: UnboundedSender<HostEvent>,
+    stop: impl Future<Output = ()>,
 ) -> Result<()> {
     let size = std::fs::metadata(&file)
         .with_context(|| format!("Datei nicht lesbar: {}", file.display()))?
@@ -69,8 +72,12 @@ pub async fn run(
     tasks.spawn(accept(ep.clone(), rx, info, file.clone(), events));
 
     let mut tick = tokio::time::interval(POLL);
+    let mut stop = std::pin::pin!(stop);
     while player.is_alive() {
-        tick.tick().await;
+        tokio::select! {
+            _ = &mut stop => break,
+            _ = tick.tick() => {}
+        }
         let (Ok(pos), Ok(paused)) = (
             player.get_f64("time-pos").await,
             player.get_bool("pause").await,

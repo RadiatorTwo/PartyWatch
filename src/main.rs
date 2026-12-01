@@ -1,3 +1,5 @@
 #![windows_subsystem = "windows"]
 
-fn main() {}
+fn main() -> eframe::Result {
+    partywatch::gui::run()
+}

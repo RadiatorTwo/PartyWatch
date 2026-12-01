@@ -1,5 +1,6 @@
 pub mod client;
 pub mod code;
+pub mod gui;
 pub mod host;
 pub mod mpv;
 pub mod proto;

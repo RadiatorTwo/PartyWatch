@@ -54,7 +54,7 @@ async fn main() -> anyhow::Result<()> {
                     print_host(ev);
                 }
             });
-            host::run(file, relay, &mpv, tx).await
+            host::run(file, relay, &mpv, tx, ctrl_c()).await
         }
         Cmd::Join { code } => {
             let target = JoinTarget::parse(&code)?;
@@ -73,9 +73,13 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
             });
-            client::run(target, relay, &mpv, tx).await
+            client::run(target, relay, &mpv, tx, ctrl_c()).await
         }
     }
+}
+
+async fn ctrl_c() {
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 fn print_host(ev: HostEvent) {
