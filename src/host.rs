@@ -1,39 +1,59 @@
+use crate::code::RoomCode;
 use crate::mpv::{Launch, Mpv};
-use crate::proto::{self, Info, Open, State};
+use crate::proto::{self, Info, Link, Open, State};
 use anyhow::{Context, Result};
+use iroh::Endpoint;
 use iroh::endpoint::{Connection, SendStream};
 use iroh_tickets::endpoint::EndpointTicket;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tokio::sync::watch;
-use tracing::{info, warn};
+use tokio::sync::{mpsc::UnboundedSender, watch};
+use tokio::task::JoinSet;
+use tracing::warn;
 
 const POLL: Duration = Duration::from_millis(500);
 const CHUNK: usize = 256 * 1024;
+const PUBLISH_BUDGET: Duration = Duration::from_secs(15);
+const LINK_EVERY: Duration = Duration::from_secs(1);
 
-pub async fn run(file: PathBuf, relay: bool, mpv: &Launch) -> Result<()> {
+#[derive(Debug, Clone)]
+pub enum HostEvent {
+    /// The room is open. `published` is false if the code may not resolve yet.
+    Ready {
+        code: String,
+        ticket: String,
+        published: bool,
+    },
+    /// A viewer is connected; sent about once a second with the current path.
+    Viewer {
+        id: String,
+        link: Option<Link>,
+    },
+    ViewerLeft {
+        id: String,
+    },
+}
+
+/// Hosts `file` until mpv is closed. Dropping the future ends everything, mpv included.
+pub async fn run(
+    file: PathBuf,
+    relay: bool,
+    mpv: &Launch,
+    events: UnboundedSender<HostEvent>,
+) -> Result<()> {
     let size = std::fs::metadata(&file)
-        .with_context(|| format!("cannot open {}", file.display()))?
+        .with_context(|| format!("Datei nicht lesbar: {}", file.display()))?
         .len();
     let name = file
         .file_name()
         .map_or("video".into(), |n| n.to_string_lossy().into_owned());
     let info = Arc::new(Info { name, size });
+    let path = file.to_str().context("Dateipfad ist kein gültiges UTF-8")?;
 
-    let ep = proto::bind(relay).await?;
-    if relay
-        && tokio::time::timeout(Duration::from_secs(10), ep.online())
-            .await
-            .is_err()
-    {
-        warn!("no relay reached within 10 s; only direct connections will work");
-    }
-    let ticket = EndpointTicket::new(ep.addr());
-    println!("\nShare this with your friends:\n\n  partywatch join {ticket}\n");
-
-    let path = file.to_str().context("file path is not valid UTF-8")?;
+    let code = RoomCode::random();
+    let ep = proto::bind(relay, Some(code.secret_key())).await?;
     let player = Mpv::spawn(
         mpv,
         &[path, "--pause", "--keep-open=yes", "--force-window=yes"],
@@ -44,23 +64,9 @@ pub async fn run(file: PathBuf, relay: bool, mpv: &Launch) -> Result<()> {
         pos: 0.0,
         paused: true,
     });
-    let ep2 = ep.clone();
-    tokio::spawn(async move {
-        while let Some(incoming) = ep2.accept().await {
-            let (rx, info, file) = (rx.clone(), info.clone(), file.clone());
-            tokio::spawn(async move {
-                match incoming.await {
-                    Ok(conn) => {
-                        let who = conn.remote_id().fmt_short().to_string();
-                        info!("{who} joined");
-                        let reason = serve(conn, rx, info, file).await;
-                        info!("{who} left: {reason:#}");
-                    }
-                    Err(e) => warn!("incoming connection failed: {e:#}"),
-                }
-            });
-        }
-    });
+    let mut tasks = JoinSet::new();
+    tasks.spawn(announce(ep.clone(), relay, code, events.clone()));
+    tasks.spawn(accept(ep.clone(), rx, info, file.clone(), events));
 
     let mut tick = tokio::time::interval(POLL);
     while player.is_alive() {
@@ -73,9 +79,57 @@ pub async fn run(file: PathBuf, relay: bool, mpv: &Launch) -> Result<()> {
         };
         tx.send_replace(State { pos, paused });
     }
-    info!("mpv closed, shutting down");
+    tasks.shutdown().await;
     ep.close().await;
     Ok(())
+}
+
+async fn announce(ep: Endpoint, relay: bool, code: RoomCode, events: UnboundedSender<HostEvent>) {
+    let published = relay && proto::wait_published(&ep, PUBLISH_BUDGET).await;
+    let _ = events.send(HostEvent::Ready {
+        code: code.to_string(),
+        ticket: EndpointTicket::new(ep.addr()).to_string(),
+        published,
+    });
+}
+
+async fn accept(
+    ep: Endpoint,
+    rx: watch::Receiver<State>,
+    info: Arc<Info>,
+    file: PathBuf,
+    events: UnboundedSender<HostEvent>,
+) {
+    let mut viewers = JoinSet::new();
+    while let Some(incoming) = ep.accept().await {
+        let (rx, info, file, events) = (rx.clone(), info.clone(), file.clone(), events.clone());
+        viewers.spawn(async move {
+            let conn = match incoming.await {
+                Ok(conn) => conn,
+                Err(e) => return warn!("incoming connection failed: {e:#}"),
+            };
+            let id = conn.remote_id().fmt_short().to_string();
+            let ticker = report_link(conn.clone(), id.clone(), events.clone());
+            let reason = tokio::select! {
+                reason = serve(conn, rx, info, file) => reason,
+                _ = ticker => unreachable!("link reporter never ends"),
+            };
+            tracing::info!("{id} left: {reason:#}");
+            let _ = events.send(HostEvent::ViewerLeft { id });
+        });
+        while viewers.try_join_next().is_some() {}
+    }
+}
+
+async fn report_link(conn: Connection, id: String, events: UnboundedSender<HostEvent>) {
+    loop {
+        let link = proto::link(&conn);
+        let _ = events.send(HostEvent::Viewer {
+            id: id.clone(),
+            link,
+        });
+        tokio::time::sleep(LINK_EVERY).await;
+    }
 }
 
 /// Handles one client until its connection ends. Returns why it ended.
@@ -85,13 +139,14 @@ async fn serve(
     info: Arc<Info>,
     file: PathBuf,
 ) -> anyhow::Error {
+    let mut streams = JoinSet::new();
     loop {
         let (mut send, mut recv) = match conn.accept_bi().await {
             Ok(s) => s,
             Err(e) => return e.into(),
         };
         let (rx, info, file) = (rx.clone(), info.clone(), file.clone());
-        tokio::spawn(async move {
+        streams.spawn(async move {
             let res = match proto::read_msg::<Open>(&mut recv).await {
                 Ok(Open::Control) => control(&mut send, rx, &info).await,
                 Ok(Open::Read { offset, len }) => read_range(&mut send, &file, offset, len).await,
@@ -101,6 +156,8 @@ async fn serve(
                 tracing::debug!("stream ended: {e:#}");
             }
         });
+        // Reap finished stream tasks so the set does not grow for the whole session.
+        while streams.try_join_next().is_some() {}
     }
 }
 

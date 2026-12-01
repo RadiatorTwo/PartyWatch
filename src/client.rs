@@ -1,44 +1,81 @@
+use crate::code::JoinTarget;
 use crate::mpv::{Launch, Mpv};
-use crate::proto::{self, Info, Open, State};
-use anyhow::{Context, Result};
+use crate::proto::{self, Info, Link, Open, State};
+use anyhow::{Context, Result, bail};
 use axum::body::Body;
 use axum::extract::State as Ext;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::Response;
+use iroh::EndpointAddr;
 use iroh::endpoint::Connection;
-use iroh_tickets::endpoint::EndpointTicket;
 use serde_json::json;
-use tracing::info;
+use std::time::Duration;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::task::JoinSet;
 
 /// Drift below this is ignored, in seconds.
 const TOLERANCE: f64 = 0.3;
 /// Drift above this is fixed by seeking; below it by playing faster or slower.
 const SEEK_ABOVE: f64 = 3.0;
 
-pub async fn run(ticket: &str, relay: bool, mpv: &Launch) -> Result<()> {
-    let ticket: EndpointTicket = ticket.trim().parse().context("invalid ticket")?;
-    let ep = proto::bind(relay).await?;
-    info!("connecting…");
-    let connect = ep.connect(ticket.endpoint_addr().clone(), proto::ALPN);
-    let conn = tokio::time::timeout(std::time::Duration::from_secs(30), connect)
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const LINK_EVERY: Duration = Duration::from_secs(1);
+const UNREACHABLE: &str = "Host nicht erreichbar. Code prüfen, läuft der Host noch?";
+
+#[derive(Debug, Clone)]
+pub enum ClientEvent {
+    /// Connected; `name` is the file the host plays.
+    Connected {
+        name: String,
+    },
+    /// Current connection path, about once a second.
+    Link(Option<Link>),
+    HostEnded,
+}
+
+/// Joins a host until mpv is closed or the host ends. Dropping the future ends everything.
+pub async fn run(
+    target: JoinTarget,
+    relay: bool,
+    mpv: &Launch,
+    events: UnboundedSender<ClientEvent>,
+) -> Result<()> {
+    let addr = match target {
+        JoinTarget::Code(_) if !relay => {
+            bail!("Beitritt per Code braucht Relays (ohne --no-relay starten)")
+        }
+        JoinTarget::Code(code) => EndpointAddr::new(code.secret_key().public()),
+        JoinTarget::Ticket(addr) => addr,
+    };
+    let ep = proto::bind(relay, None).await?;
+    let connect = ep.connect(addr, proto::ALPN);
+    let conn = tokio::time::timeout(CONNECT_TIMEOUT, connect)
         .await
-        .context("host not reachable within 30 s")?
-        .context("cannot reach host")?;
+        .context(UNREACHABLE)?
+        .context(UNREACHABLE)?;
     let (mut send, mut ctl) = conn.open_bi().await?;
     proto::write_msg(&mut send, &Open::Control).await?;
     let info: Info = proto::read_msg(&mut ctl).await?;
-    info!(
-        "connected, host plays {} ({} MB)",
-        info.name,
-        info.size / 1_000_000
-    );
+    let _ = events.send(ClientEvent::Connected {
+        name: info.name.clone(),
+    });
 
+    let mut tasks = JoinSet::new();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/media", listener.local_addr()?);
     let app = axum::Router::new()
         .fallback(media)
         .with_state((conn.clone(), info.size));
-    tokio::spawn(async move { axum::serve(listener, app).await });
+    tasks.spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let (c, ev) = (conn.clone(), events.clone());
+    tasks.spawn(async move {
+        loop {
+            let _ = ev.send(ClientEvent::Link(proto::link(&c)));
+            tokio::time::sleep(LINK_EVERY).await;
+        }
+    });
 
     let title = format!("--force-media-title={}", info.name);
     let player = Mpv::spawn(
@@ -54,9 +91,10 @@ pub async fn run(ticket: &str, relay: bool, mpv: &Launch) -> Result<()> {
     .await?;
 
     let mut speed = 1.0;
+    let mut first = true;
     while player.is_alive() {
         let Ok(host) = proto::read_msg::<State>(&mut ctl).await else {
-            info!("host ended the session");
+            let _ = events.send(ClientEvent::HostEnded);
             break;
         };
         // Skip corrections while mpv is still loading or catching up after a seek.
@@ -80,7 +118,9 @@ pub async fn run(ticket: &str, relay: bool, mpv: &Launch) -> Result<()> {
             pos,
             host.pos - pos
         );
-        match correction(host, pos) {
+        let fix = correction(first, host, pos);
+        first = false;
+        match fix {
             Fix::Seek(to) => {
                 player.command(json!(["seek", to, "absolute"])).await?;
                 speed = set_speed(&player, speed, 1.0).await?;
@@ -97,10 +137,12 @@ enum Fix {
     Speed(f64),
 }
 
-fn correction(host: State, local_pos: f64) -> Fix {
+/// `first`: the first correction after joining; jump straight to the host instead of
+/// catching up slowly.
+fn correction(first: bool, host: State, local_pos: f64) -> Fix {
     let behind = host.pos - local_pos;
     let drift = behind.abs();
-    if drift > SEEK_ABOVE || (host.paused && drift > TOLERANCE) {
+    if drift > SEEK_ABOVE || ((first || host.paused) && drift > TOLERANCE) {
         Fix::Seek(host.pos)
     } else if host.paused || drift <= TOLERANCE {
         Fix::Speed(1.0)
@@ -210,12 +252,18 @@ mod tests {
 
     #[test]
     fn corrections() {
-        assert_eq!(correction(st(10.0, false), 10.1), Fix::Speed(1.0));
-        assert_eq!(correction(st(10.0, false), 9.5), Fix::Speed(1.04));
-        assert_eq!(correction(st(10.0, false), 10.5), Fix::Speed(0.96));
-        assert_eq!(correction(st(10.0, false), 8.0), Fix::Speed(1.10));
-        assert_eq!(correction(st(10.0, false), 5.0), Fix::Seek(10.0));
-        assert_eq!(correction(st(10.0, true), 9.5), Fix::Seek(10.0));
-        assert_eq!(correction(st(10.0, true), 10.1), Fix::Speed(1.0));
+        assert_eq!(correction(false, st(10.0, false), 10.1), Fix::Speed(1.0));
+        assert_eq!(correction(false, st(10.0, false), 9.5), Fix::Speed(1.04));
+        assert_eq!(correction(false, st(10.0, false), 10.5), Fix::Speed(0.96));
+        assert_eq!(correction(false, st(10.0, false), 8.0), Fix::Speed(1.10));
+        assert_eq!(correction(false, st(10.0, false), 5.0), Fix::Seek(10.0));
+        assert_eq!(correction(false, st(10.0, true), 9.5), Fix::Seek(10.0));
+        assert_eq!(correction(false, st(10.0, true), 10.1), Fix::Speed(1.0));
+    }
+
+    #[test]
+    fn first_sync_seeks_instead_of_speeding_up() {
+        assert_eq!(correction(true, st(1.33, false), 0.10), Fix::Seek(1.33));
+        assert_eq!(correction(true, st(1.33, false), 1.20), Fix::Speed(1.0));
     }
 }

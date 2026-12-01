@@ -19,7 +19,9 @@ pub struct RoomCode(String);
 impl RoomCode {
     pub fn random() -> Self {
         let bytes = SecretKey::generate().to_bytes();
-        let bits = bytes[..5].iter().fold(0u64, |acc, b| acc << 8 | u64::from(*b));
+        let bits = bytes[..5]
+            .iter()
+            .fold(0u64, |acc, b| acc << 8 | u64::from(*b));
         let code = (0..LEN)
             .map(|i| ALPHABET[(bits >> (5 * (LEN - 1 - i)) & 31) as usize] as char)
             .collect();
@@ -127,7 +129,13 @@ mod tests {
             iroh::SecretKey::from_bytes(&[7; 32]).public(),
         ))
         .to_string();
-        assert!(matches!(JoinTarget::parse(&t).unwrap(), JoinTarget::Ticket(_)));
-        assert!(matches!(JoinTarget::parse("k7qm2xpa").unwrap(), JoinTarget::Code(_)));
+        assert!(matches!(
+            JoinTarget::parse(&t).unwrap(),
+            JoinTarget::Ticket(_)
+        ));
+        assert!(matches!(
+            JoinTarget::parse("k7qm2xpa").unwrap(),
+            JoinTarget::Code(_)
+        ));
     }
 }

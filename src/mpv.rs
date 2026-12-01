@@ -38,7 +38,7 @@ impl Mpv {
             .kill_on_drop(true)
             .spawn()
             .with_context(|| {
-                format!("cannot start mpv ({bin}); install mpv or pass --mpv <path>")
+                format!("mpv nicht gefunden ({bin}). mpv.exe neben partywatch.exe legen oder PARTYWATCH_MPV setzen.")
             })?;
         let mut last_err = None;
         for _ in 0..100 {

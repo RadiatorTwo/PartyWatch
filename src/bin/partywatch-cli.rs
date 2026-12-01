@@ -1,10 +1,11 @@
-
-
-
-
 use clap::{Parser, Subcommand};
-use partywatch::{client, host, mpv};
+use partywatch::client::{self, ClientEvent};
+use partywatch::code::JoinTarget;
+use partywatch::host::{self, HostEvent};
+use partywatch::mpv;
 use std::path::PathBuf;
+use tokio::sync::mpsc;
+use tracing::{info, warn};
 
 /// Watch a local video together over the internet, peer to peer.
 #[derive(Parser)]
@@ -27,8 +28,8 @@ struct Cli {
 enum Cmd {
     /// Play a file and let others join.
     Host { file: PathBuf },
-    /// Join a host with the ticket it printed.
-    Join { ticket: String },
+    /// Join a host with its room code (or the full ticket).
+    Join { code: String },
 }
 
 #[tokio::main]
@@ -46,7 +47,57 @@ async fn main() -> anyhow::Result<()> {
         extra: cli.mpv_args,
     };
     match cli.cmd {
-        Cmd::Host { file } => host::run(file, relay, &mpv).await,
-        Cmd::Join { ticket } => client::run(&ticket, relay, &mpv).await,
+        Cmd::Host { file } => {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    print_host(ev);
+                }
+            });
+            host::run(file, relay, &mpv, tx).await
+        }
+        Cmd::Join { code } => {
+            let target = JoinTarget::parse(&code)?;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                let mut last = None;
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        ClientEvent::Connected { name } => info!("connected, host plays {name}"),
+                        ClientEvent::Link(link) if link.map(|l| l.relay) != last => {
+                            last = link.map(|l| l.relay);
+                            info!("link: {}", link.map_or("unknown".into(), |l| l.to_string()));
+                        }
+                        ClientEvent::Link(_) => {}
+                        ClientEvent::HostEnded => info!("host ended the session"),
+                    }
+                }
+            });
+            client::run(target, relay, &mpv, tx).await
+        }
+    }
+}
+
+fn print_host(ev: HostEvent) {
+    match ev {
+        HostEvent::Ready {
+            code,
+            ticket,
+            published,
+        } => {
+            println!(
+                "
+Code:   {code}
+Ticket: {ticket}
+"
+            );
+            if !published {
+                warn!("code may not resolve (no relay or DNS not confirmed); use the ticket");
+            }
+        }
+        HostEvent::Viewer { id, link } => {
+            tracing::debug!("{id}: {}", link.map_or("unknown".into(), |l| l.to_string()))
+        }
+        HostEvent::ViewerLeft { id } => info!("{id} left"),
     }
 }
