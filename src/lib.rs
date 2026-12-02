@@ -3,6 +3,7 @@ pub mod client;
 pub mod code;
 pub mod gui;
 pub mod host;
+pub mod ledger;
 pub mod mpv;
 pub mod piece;
 pub mod proto;
