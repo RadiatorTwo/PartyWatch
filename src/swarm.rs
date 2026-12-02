@@ -173,6 +173,8 @@ struct Req {
     from: Option<EndpointId>,
     need: Need,
     since: Instant,
+    /// Also asked for elsewhere: a slow playback piece at the host, or an urgent piece
+    /// stuck in prefetch as playback. Each request is backed up at most once.
     fallback: bool,
 }
 
@@ -464,7 +466,8 @@ impl Actor {
         }
     }
 
-    /// Asks the planner for requests until it has none and starts them.
+    /// Asks the planner for requests until it has none and starts them. Urgent pieces
+    /// stuck in prefetch are asked for once more as playback first.
     fn plan(&mut self) {
         let mine = self.cache.bitmap();
         let play = *self.play.borrow();
@@ -485,7 +488,7 @@ impl Actor {
                         }
                     })
                     .collect();
-                planner::next(&View {
+                let view = View {
                     mine: &mine,
                     in_flight: &in_flight,
                     host_refused: &host_refused,
@@ -497,9 +500,23 @@ impl Actor {
                     },
                     peers: &peers,
                     salt: self.salt,
-                })
+                };
+                self.requests
+                    .iter()
+                    .filter(|(_, r)| r.need != Need::Playback && !r.fallback)
+                    .find_map(|(key, r)| {
+                        let asked = r.from.and_then(|id| ids.iter().position(|i| *i == id));
+                        planner::escalate(&view, r.index, asked).map(|req| (Some(*key), req))
+                    })
+                    .or_else(|| planner::next(&view).map(|req| (None, req)))
             };
-            let Some(req) = next else { break };
+            let Some((stuck, req)) = next else { break };
+            if let Some(key) = stuck {
+                self.requests.get_mut(&key).unwrap().fallback = true;
+                if req.src == Src::Host && !self.host_up {
+                    continue;
+                }
+            }
             let from = match req.src {
                 Src::Host => None,
                 Src::Peer(i) => Some(ids[i]),

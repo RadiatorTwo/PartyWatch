@@ -103,6 +103,31 @@ pub fn next(v: &View) -> Option<Request> {
     None
 }
 
+/// `next` skips urgent pieces already open as a prefetch, which may wait at a slow peer
+/// or behind the host's prefetch slots. Such a piece (asked of peer `asked`, `None` = the
+/// host) is asked for once more as playback: from another direct peer with a free slot,
+/// else from the host, which serves playback without slot limit.
+pub fn escalate(v: &View, index: u32, asked: Option<usize>) -> Option<Request> {
+    let end = v.play.saturating_add(URGENT_WINDOW).min(v.mine.len());
+    if !(v.play..end).contains(&index) || v.mine.has(index) {
+        return None;
+    }
+    let peer = v
+        .peers
+        .iter()
+        .enumerate()
+        .filter(|&(i, p)| {
+            Some(i) != asked && p.direct && p.open < MAX_PER_SOURCE && p.has.has(index)
+        })
+        .min_by_key(|(i, p)| (p.open, *i))
+        .map(|(i, _)| i);
+    Some(Request {
+        index,
+        src: peer.map_or(Src::Host, Src::Peer),
+        need: Need::Playback,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,6 +268,67 @@ mod tests {
         let only20 = bm(40, [20]);
         let r = run(&mine, &[], &[], 4, &[peer(&only20, true, 0)]);
         assert_eq!(r, None);
+    }
+
+    fn view<'a>(
+        mine: &'a Bitmap,
+        play: u32,
+        host_open: usize,
+        peers: &'a [PeerView<'a>],
+    ) -> View<'a> {
+        static EMPTY: std::sync::LazyLock<HashSet<u32>> = std::sync::LazyLock::new(HashSet::new);
+        View {
+            mine,
+            in_flight: &EMPTY,
+            host_refused: &EMPTY,
+            play,
+            host_open,
+            peers,
+            salt: 7,
+        }
+    }
+
+    #[test]
+    fn urgent_prefetch_escalates_to_other_direct_peer() {
+        let (mine, all) = (Bitmap::empty(40), Bitmap::full(40));
+        let peers = [peer(&all, true, 1), peer(&all, true, 0)];
+        let r = escalate(&view(&mine, 10, 4, &peers), 12, Some(0));
+        assert_eq!(
+            r,
+            Some(Request {
+                index: 12,
+                src: Src::Peer(1),
+                need: Need::Playback
+            })
+        );
+    }
+
+    #[test]
+    fn urgent_prefetch_escalates_to_host_even_when_host_is_busy() {
+        let (mine, all) = (Bitmap::empty(40), Bitmap::full(40));
+        let peers = [peer(&all, true, 1), peer(&all, true, MAX_PER_SOURCE)];
+        let r = escalate(&view(&mine, 10, MAX_PER_SOURCE, &peers), 12, Some(0));
+        assert_eq!(
+            r,
+            Some(Request {
+                index: 12,
+                src: Src::Host,
+                need: Need::Playback
+            })
+        );
+        // A prefetch already waiting at the host goes to the host again, as playback.
+        let r = escalate(&view(&mine, 10, MAX_PER_SOURCE, &[]), 12, None);
+        assert_eq!(r.map(|r| r.src), Some(Src::Host));
+    }
+
+    #[test]
+    fn prefetch_outside_urgent_window_is_not_escalated() {
+        let mine = Bitmap::empty(40);
+        assert_eq!(escalate(&view(&mine, 10, 0, &[]), 9, None), None);
+        assert_eq!(escalate(&view(&mine, 10, 0, &[]), 26, None), None);
+        assert_eq!(escalate(&view(&mine, u32::MAX, 0, &[]), 12, None), None);
+        let have = bm(40, [12]);
+        assert_eq!(escalate(&view(&have, 10, 0, &[]), 12, None), None);
     }
 
     #[test]
