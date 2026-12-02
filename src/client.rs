@@ -125,9 +125,10 @@ pub async fn run(
         mpv,
         &[
             &url,
-            // Pieces are prefetched locally; without mpv's own cache its HTTP reads, and
-            // so the urgent playback requests, stay near the real playback position.
-            "--cache=no",
+            // A bounded cache keeps mpv's HTTP reads, and so the urgent playback requests,
+            // near the real playback position while still absorbing network jitter.
+            "--cache=yes",
+            "--cache-secs=15",
             "--pause",
             "--keep-open=yes",
             "--force-window=yes",
