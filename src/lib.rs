@@ -6,4 +6,5 @@ pub mod host;
 pub mod ledger;
 pub mod mpv;
 pub mod piece;
+pub mod planner;
 pub mod proto;
