@@ -80,6 +80,32 @@ async fn spoofed_address_is_rejected() {
 }
 
 #[tokio::test]
+async fn joined_viewer_gets_later_changes() {
+    let (dir, _, host, room, _events, state) = room("changes").await;
+    let (_a_ep, _a, (_a_send, mut a_ctl)) = viewer(host.addr()).await;
+    let mut next = async || {
+        tokio::time::timeout(Duration::from_secs(5), proto::read_msg::<Ctl>(&mut a_ctl))
+            .await
+            .expect("no Ctl in time")
+            .unwrap()
+    };
+    assert!(matches!(next().await, Ctl::Peers(p) if p.is_empty()));
+
+    let (b_ep, _b, _b_ctl) = viewer(host.addr()).await;
+    assert!(matches!(next().await, Ctl::Peers(p) if p.len() == 1 && p[0].id == b_ep.id()));
+
+    let moved = State {
+        pos: 5.0,
+        paused: false,
+    };
+    state.send_replace(moved);
+    assert!(matches!(next().await, Ctl::State(s) if s == moved));
+
+    room.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn prefetch_piece_served_once() {
     let (dir, data, host, room, mut events_rx, _state) = room("prefetch").await;
 

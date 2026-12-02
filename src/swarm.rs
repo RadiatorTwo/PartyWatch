@@ -1,0 +1,548 @@
+//! Viewer side of the piece swarm. One actor task owns all state: connections to the host
+//! and to other viewers, their bitmaps and the open requests. Helper tasks (fetches,
+//! per-connection serving, dialing, accepting) report back over one channel.
+
+use crate::cache::Cache;
+use crate::piece::{Bitmap, piece_count, piece_span};
+use crate::planner::{self, MAX_PER_SOURCE, PeerView, Src, View};
+use crate::proto::{self, ALPN, Have, Need, Open, PieceStatus};
+use crate::serve::{self, Server, Store};
+use anyhow::{Result, anyhow};
+use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::{broadcast, oneshot, watch};
+use tokio::task::JoinSet;
+use tracing::{debug, info, warn};
+
+/// Prefetch pieces a viewer sends to others at once; playback pieces are not limited.
+const PREFETCH_SLOTS: usize = 4;
+const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// A playback piece open this long at a peer is also requested from the host.
+const URGENT_FALLBACK: Duration = Duration::from_secs(3);
+/// After this, a piece the host refused is asked for again.
+const REFUSED_RETRY: Duration = Duration::from_secs(10);
+const TICK: Duration = Duration::from_secs(1);
+/// How long an incoming connection may wait for its id to show up in our peer list;
+/// the dialer may learn about us from the host a little earlier than we learn about it.
+const LIST_GRACE: Duration = Duration::from_secs(5);
+/// `play` until mpv reads something: no piece is urgent.
+const NO_PLAY: u32 = u32::MAX;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SwarmEvent {
+    /// Sent on change. `peers` = connected other viewers.
+    Progress { percent: u8, peers: usize },
+}
+
+/// A running swarm. Dropping it stops all its tasks.
+pub struct Swarm {
+    tasks: JoinSet<()>,
+    play: watch::Sender<u32>,
+    stop: oneshot::Sender<()>,
+}
+
+impl Swarm {
+    /// Starts prefetching over `host`, which must have completed the control handshake.
+    /// `peers` is the host's latest viewer list. The host connection stays the caller's.
+    pub fn start(
+        ep: Endpoint,
+        host: Connection,
+        cache: Arc<Cache>,
+        peers: watch::Receiver<Vec<EndpointAddr>>,
+        events: UnboundedSender<SwarmEvent>,
+    ) -> Swarm {
+        let (play, play_rx) = watch::channel(NO_PLAY);
+        let (stop, stop_rx) = oneshot::channel();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let pieces = piece_count(cache.size());
+        let salt = u64::from_le_bytes(SecretKey::generate().to_bytes()[..8].try_into().unwrap());
+        let actor = Actor {
+            server: Arc::new(Server::new(
+                Arc::new(CacheStore(cache.clone())),
+                PREFETCH_SLOTS,
+            )),
+            // Each piece is announced at most once, so receivers never lag.
+            haves: broadcast::Sender::new(pieces.max(1) as usize),
+            ep,
+            host,
+            host_key: 0,
+            host_up: true,
+            cache,
+            pieces,
+            listed: peers,
+            play: play_rx,
+            peers: HashMap::new(),
+            dialing: HashSet::new(),
+            requests: HashMap::new(),
+            host_refused: HashMap::new(),
+            next_key: 1,
+            tx,
+            helpers: JoinSet::new(),
+            events,
+            last: None,
+            salt,
+        };
+        let mut tasks = JoinSet::new();
+        tasks.spawn(actor.run(rx, stop_rx));
+        Swarm { tasks, play, stop }
+    }
+
+    /// The piece mpv reads now; pieces from here on become urgent.
+    pub fn set_play(&self, piece: u32) {
+        self.play.send_replace(piece);
+    }
+
+    /// Stops all tasks and closes the connections to other viewers.
+    pub async fn close(self) {
+        let Swarm {
+            mut tasks,
+            play: _play,
+            stop,
+        } = self;
+        let _ = stop.send(());
+        while tasks.join_next().await.is_some() {}
+    }
+}
+
+/// Serves only pieces that are in the cache: `read_piece` returns zeros for others.
+struct CacheStore(Arc<Cache>);
+
+impl Store for CacheStore {
+    fn piece_count(&self) -> u32 {
+        piece_count(self.0.size())
+    }
+
+    fn admit(&self, _: EndpointId, index: u32, _: Need) -> Option<PieceStatus> {
+        (!self.0.has(index)).then_some(PieceStatus::Missing)
+    }
+
+    fn read(&self, index: u32) -> Result<Vec<u8>> {
+        self.0.read_piece(index)
+    }
+
+    fn sent(&self, _: EndpointId, _: u32, _: bool) {}
+}
+
+enum Msg {
+    /// An accepted connection from a listed viewer.
+    Connected(Connection),
+    /// A dial attempt ended.
+    Dialed(EndpointId, Option<Connection>),
+    /// Serving a connection ended. `key` tells it from a newer connection to the same id.
+    Gone {
+        key: u64,
+    },
+    Have {
+        key: u64,
+        have: Have,
+    },
+    Fetched {
+        key: u64,
+        outcome: Outcome,
+    },
+}
+
+enum Outcome {
+    /// Written to the cache; `false` if it was already there.
+    Stored(bool),
+    Refused(PieceStatus),
+    Failed,
+}
+
+struct Peer {
+    key: u64,
+    conn: Connection,
+    has: Bitmap,
+    direct: bool,
+}
+
+struct Req {
+    index: u32,
+    /// `None` = the host.
+    from: Option<EndpointId>,
+    need: Need,
+    since: Instant,
+    fallback: bool,
+}
+
+struct Actor {
+    ep: Endpoint,
+    host: Connection,
+    host_key: u64,
+    /// False once the host connection ended; then nothing more is asked of it.
+    host_up: bool,
+    cache: Arc<Cache>,
+    server: Arc<Server>,
+    pieces: u32,
+    listed: watch::Receiver<Vec<EndpointAddr>>,
+    play: watch::Receiver<u32>,
+    peers: HashMap<EndpointId, Peer>,
+    dialing: HashSet<EndpointId>,
+    requests: HashMap<u64, Req>,
+    host_refused: HashMap<u32, Instant>,
+    /// Newly stored pieces, sent to every connection's `Have` stream.
+    haves: broadcast::Sender<u32>,
+    next_key: u64,
+    tx: UnboundedSender<Msg>,
+    helpers: JoinSet<()>,
+    events: UnboundedSender<SwarmEvent>,
+    last: Option<SwarmEvent>,
+    salt: u64,
+}
+
+enum Wake {
+    Stop,
+    Msg(Msg),
+    Listed(bool),
+    Tick,
+    Other,
+}
+
+impl Actor {
+    async fn run(mut self, mut rx: UnboundedReceiver<Msg>, mut stop: oneshot::Receiver<()>) {
+        self.helpers.spawn(accept(
+            self.ep.clone(),
+            self.listed.clone(),
+            self.tx.clone(),
+        ));
+        self.serve(self.host.clone(), self.host_key);
+        self.listed.mark_changed();
+        let mut listed_open = true;
+        let mut tick = tokio::time::interval(TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let wake = tokio::select! {
+                biased;
+                _ = &mut stop => Wake::Stop,
+                Some(msg) = rx.recv() => Wake::Msg(msg),
+                r = self.listed.changed(), if listed_open => Wake::Listed(r.is_ok()),
+                _ = self.play.changed() => Wake::Other,
+                _ = tick.tick() => Wake::Tick,
+            };
+            match wake {
+                Wake::Stop => break,
+                Wake::Msg(msg) => self.handle(msg),
+                Wake::Listed(true) => self.list_changed(),
+                Wake::Listed(false) => listed_open = false,
+                Wake::Tick => self.expire(),
+                Wake::Other => {}
+            }
+            while self.helpers.try_join_next().is_some() {}
+            for p in self.peers.values_mut() {
+                p.direct = proto::link(&p.conn).is_some_and(|l| !l.relay);
+            }
+            self.plan();
+            self.report();
+        }
+        for p in self.peers.values() {
+            p.conn.close(0u32.into(), b"bye");
+        }
+        self.helpers.shutdown().await;
+    }
+
+    fn key(&mut self) -> u64 {
+        self.next_key += 1;
+        self.next_key
+    }
+
+    fn handle(&mut self, msg: Msg) {
+        match msg {
+            Msg::Connected(conn) => self.connected(conn),
+            Msg::Dialed(id, conn) => {
+                self.dialing.remove(&id);
+                if let Some(conn) = conn {
+                    self.connected(conn);
+                }
+            }
+            Msg::Gone { key } if key == self.host_key => {
+                warn!("host connection ended, no more pieces from the host");
+                self.host_up = false;
+            }
+            Msg::Gone { key } => {
+                if let Some(id) = self.peer_by_key(key)
+                    && let Some(p) = self.peers.remove(&id)
+                {
+                    p.conn.close(0u32.into(), b"bye");
+                }
+            }
+            Msg::Have { key, have } => {
+                let pieces = self.pieces;
+                let Some(p) = self.peer_by_key(key).and_then(|id| self.peers.get_mut(&id)) else {
+                    return;
+                };
+                match have {
+                    Have::All(map) if map.len() == pieces => {
+                        self.host_refused.retain(|i, _| !map.has(*i));
+                        p.has = map;
+                    }
+                    Have::One(i) if i < pieces => {
+                        p.has.set(i);
+                        self.host_refused.remove(&i);
+                    }
+                    _ => debug!("ignored bad Have from {}", p.conn.remote_id().fmt_short()),
+                }
+            }
+            Msg::Fetched { key, outcome } => {
+                let Some(req) = self.requests.remove(&key) else {
+                    return;
+                };
+                match outcome {
+                    Outcome::Stored(true) => {
+                        let _ = self.haves.send(req.index);
+                    }
+                    Outcome::Refused(PieceStatus::Elsewhere) if req.from.is_none() => {
+                        self.host_refused.insert(req.index, Instant::now());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn peer_by_key(&self, key: u64) -> Option<EndpointId> {
+        self.peers
+            .iter()
+            .find(|(_, p)| p.key == key)
+            .map(|(id, _)| *id)
+    }
+
+    fn is_listed(&self, id: EndpointId) -> bool {
+        self.listed.borrow().iter().any(|a| a.id == id)
+    }
+
+    fn connected(&mut self, conn: Connection) {
+        let id = conn.remote_id();
+        if !self.is_listed(id) {
+            conn.close(1u32.into(), b"not in room");
+            return;
+        }
+        let key = self.key();
+        self.serve(conn.clone(), key);
+        let peer = Peer {
+            key,
+            conn,
+            has: Bitmap::empty(self.pieces),
+            direct: false,
+        };
+        if let Some(old) = self.peers.insert(id, peer) {
+            old.conn.close(0u32.into(), b"replaced");
+        }
+    }
+
+    /// Answers the connection's requests and exchanges `Have` streams over it.
+    fn serve(&mut self, conn: Connection, key: u64) {
+        // Subscribe before the snapshot: a piece in between is announced twice, not never.
+        let updates = self.haves.subscribe();
+        let initial = self.cache.bitmap();
+        let (server, tx) = (self.server.clone(), self.tx.clone());
+        self.helpers.spawn(async move {
+            let t = tx.clone();
+            let on_have = move |have| {
+                let _ = t.send(Msg::Have { key, have });
+            };
+            let on_other = |_: Open, _: SendStream, _: RecvStream| async {
+                Err::<(), _>(anyhow!("unsupported request"))
+            };
+            let reason = tokio::select! {
+                e = serve::dispatch(&conn, server, on_have, on_other) => e,
+                r = serve::send_haves(&conn, initial, updates) => {
+                    r.err().unwrap_or_else(|| anyhow!("have updates ended"))
+                }
+            };
+            debug!(
+                "{}: connection ended: {reason:#}",
+                conn.remote_id().fmt_short()
+            );
+            let _ = tx.send(Msg::Gone { key });
+        });
+    }
+
+    /// Closes connections to viewers no longer listed and dials new ones with a larger id.
+    fn list_changed(&mut self) {
+        let listed = self.listed.borrow_and_update().clone();
+        self.peers.retain(|id, p| {
+            let keep = listed.iter().any(|a| a.id == *id);
+            if !keep {
+                p.conn.close(0u32.into(), b"left room");
+            }
+            keep
+        });
+        let own = self.ep.id();
+        for addr in listed {
+            let id = addr.id;
+            if id <= own || self.peers.contains_key(&id) || !self.dialing.insert(id) {
+                continue;
+            }
+            let (ep, tx) = (self.ep.clone(), self.tx.clone());
+            self.helpers.spawn(async move {
+                let conn = match tokio::time::timeout(DIAL_TIMEOUT, ep.connect(addr, ALPN)).await {
+                    Ok(Ok(conn)) => Some(conn),
+                    Ok(Err(e)) => {
+                        info!("{}: could not connect: {e:#}", id.fmt_short());
+                        None
+                    }
+                    Err(_) => {
+                        info!("{}: connecting timed out", id.fmt_short());
+                        None
+                    }
+                };
+                let _ = tx.send(Msg::Dialed(id, conn));
+            });
+        }
+    }
+
+    /// Lets refused pieces be asked for again and sends slow playback pieces to the host too.
+    fn expire(&mut self) {
+        self.host_refused
+            .retain(|_, at| at.elapsed() < REFUSED_RETRY);
+        let slow: Vec<u32> = self
+            .requests
+            .values_mut()
+            .filter(|r| {
+                r.from.is_some()
+                    && r.need == Need::Playback
+                    && !r.fallback
+                    && r.since.elapsed() > URGENT_FALLBACK
+            })
+            .map(|r| {
+                r.fallback = true;
+                r.index
+            })
+            .collect();
+        if self.host_up {
+            for index in slow {
+                self.fetch(index, None, Need::Playback);
+            }
+        }
+    }
+
+    /// Asks the planner for requests until it has none and starts them.
+    fn plan(&mut self) {
+        let mine = self.cache.bitmap();
+        let play = *self.play.borrow();
+        let ids: Vec<EndpointId> = self.peers.keys().copied().collect();
+        loop {
+            let next = {
+                let open = |from| self.requests.values().filter(|r| r.from == from).count();
+                let in_flight: HashSet<u32> = self.requests.values().map(|r| r.index).collect();
+                let host_refused: HashSet<u32> = self.host_refused.keys().copied().collect();
+                let peers: Vec<PeerView> = ids
+                    .iter()
+                    .map(|id| {
+                        let p = &self.peers[id];
+                        PeerView {
+                            has: &p.has,
+                            direct: p.direct,
+                            open: open(Some(*id)),
+                        }
+                    })
+                    .collect();
+                planner::next(&View {
+                    mine: &mine,
+                    in_flight: &in_flight,
+                    host_refused: &host_refused,
+                    play,
+                    host_open: if self.host_up {
+                        open(None)
+                    } else {
+                        MAX_PER_SOURCE
+                    },
+                    peers: &peers,
+                    salt: self.salt,
+                })
+            };
+            let Some(req) = next else { break };
+            let from = match req.src {
+                Src::Host => None,
+                Src::Peer(i) => Some(ids[i]),
+            };
+            self.fetch(req.index, from, req.need);
+        }
+    }
+
+    fn fetch(&mut self, index: u32, from: Option<EndpointId>, need: Need) {
+        let conn = match from {
+            None => self.host.clone(),
+            Some(id) => self.peers[&id].conn.clone(),
+        };
+        let key = self.key();
+        self.requests.insert(
+            key,
+            Req {
+                index,
+                from,
+                need,
+                since: Instant::now(),
+                fallback: false,
+            },
+        );
+        let (cache, tx) = (self.cache.clone(), self.tx.clone());
+        self.helpers.spawn(async move {
+            let (_, len) = piece_span(cache.size(), index);
+            let outcome = match proto::fetch_piece(&conn, index, need, len).await {
+                Ok(Ok(bytes)) => {
+                    match tokio::task::spawn_blocking(move || cache.write_piece(index, &bytes))
+                        .await
+                    {
+                        Ok(Ok(new)) => Outcome::Stored(new),
+                        Ok(Err(e)) => {
+                            warn!("piece {index}: {e:#}");
+                            Outcome::Failed
+                        }
+                        Err(e) => {
+                            warn!("piece {index}: {e}");
+                            Outcome::Failed
+                        }
+                    }
+                }
+                Ok(Err(status)) => Outcome::Refused(status),
+                Err(e) => {
+                    debug!("piece {index}: {e:#}");
+                    Outcome::Failed
+                }
+            };
+            let _ = tx.send(Msg::Fetched { key, outcome });
+        });
+    }
+
+    fn report(&mut self) {
+        let event = SwarmEvent::Progress {
+            percent: self.cache.bitmap().percent(),
+            peers: self.peers.len(),
+        };
+        if self.last != Some(event) {
+            self.last = Some(event);
+            let _ = self.events.send(event);
+        }
+    }
+}
+
+/// Accepts connections from viewers in the host's peer list; others are closed.
+async fn accept(
+    ep: Endpoint,
+    listed: watch::Receiver<Vec<EndpointAddr>>,
+    tx: UnboundedSender<Msg>,
+) {
+    let mut handshakes = JoinSet::new();
+    while let Some(incoming) = ep.accept().await {
+        let (mut listed, tx) = (listed.clone(), tx.clone());
+        handshakes.spawn(async move {
+            let conn = match incoming.await {
+                Ok(conn) => conn,
+                Err(e) => return debug!("incoming connection failed: {e:#}"),
+            };
+            let id = conn.remote_id();
+            let known = listed.wait_for(|l| l.iter().any(|a| a.id == id));
+            if matches!(tokio::time::timeout(LIST_GRACE, known).await, Ok(Ok(_))) {
+                let _ = tx.send(Msg::Connected(conn));
+            } else {
+                conn.close(1u32.into(), b"not in room");
+            }
+        });
+        while handshakes.try_join_next().is_some() {}
+    }
+}

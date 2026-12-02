@@ -305,19 +305,20 @@ async fn send_ctl(send: &mut SendStream, id: EndpointId, shared: &Shared) -> Res
     state.mark_changed();
     peers.mark_changed();
     proto::write_msg(send, &shared.info).await?;
+    // `changed()` marks the value as seen, so each branch sends what it saw.
     loop {
-        let msg = if state.has_changed()? {
-            Ctl::State(*state.borrow_and_update())
-        } else if peers.has_changed()? {
-            let all = peers.borrow_and_update();
-            let others = all.iter().filter(|(p, _)| *p != id);
-            Ctl::Peers(others.map(|(_, a)| a.clone()).collect())
-        } else {
-            tokio::select! {
-                r = state.changed() => r?,
-                r = peers.changed() => r?,
+        let msg = tokio::select! {
+            biased;
+            r = state.changed() => {
+                r?;
+                Ctl::State(*state.borrow_and_update())
             }
-            continue;
+            r = peers.changed() => {
+                r?;
+                let all = peers.borrow_and_update();
+                let others = all.iter().filter(|(p, _)| *p != id);
+                Ctl::Peers(others.map(|(_, a)| a.clone()).collect())
+            }
         };
         proto::write_msg(send, &msg).await?;
     }
