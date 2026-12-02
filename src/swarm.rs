@@ -29,6 +29,12 @@ const TICK: Duration = Duration::from_secs(1);
 /// How long an incoming connection may wait for its id to show up in our peer list;
 /// the dialer may learn about us from the host a little earlier than we learn about it.
 const LIST_GRACE: Duration = Duration::from_secs(5);
+/// Waits before dialing a lost peer again, by attempt; the last one repeats.
+const REDIAL: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+];
 /// `play` until mpv reads something: no piece is urgent.
 const NO_PLAY: u32 = u32::MAX;
 
@@ -77,6 +83,7 @@ impl Swarm {
             play: play_rx,
             peers: HashMap::new(),
             dialing: HashSet::new(),
+            redial: HashMap::new(),
             requests: HashMap::new(),
             host_refused: HashMap::new(),
             next_key: 1,
@@ -182,6 +189,8 @@ struct Actor {
     play: watch::Receiver<u32>,
     peers: HashMap<EndpointId, Peer>,
     dialing: HashSet<EndpointId>,
+    /// Lost peers we dial: when to try again and how many tries so far.
+    redial: HashMap<EndpointId, (Instant, usize)>,
     requests: HashMap<u64, Req>,
     host_refused: HashMap<u32, Instant>,
     /// Newly stored pieces, sent to every connection's `Have` stream.
@@ -254,8 +263,9 @@ impl Actor {
             Msg::Connected(conn) => self.connected(conn),
             Msg::Dialed(id, conn) => {
                 self.dialing.remove(&id);
-                if let Some(conn) = conn {
-                    self.connected(conn);
+                match conn {
+                    Some(conn) => self.connected(conn),
+                    None => self.lost(id),
                 }
             }
             Msg::Gone { key } if key == self.host_key => {
@@ -267,6 +277,7 @@ impl Actor {
                     && let Some(p) = self.peers.remove(&id)
                 {
                     p.conn.close(0u32.into(), b"bye");
+                    self.lost(id);
                 }
             }
             Msg::Have { key, have } => {
@@ -320,6 +331,7 @@ impl Actor {
             conn.close(1u32.into(), b"not in room");
             return;
         }
+        self.redial.remove(&id);
         let key = self.key();
         self.serve(conn.clone(), key);
         let peer = Peer {
@@ -371,32 +383,64 @@ impl Actor {
             }
             keep
         });
+        self.redial
+            .retain(|id, _| listed.iter().any(|a| a.id == *id));
         let own = self.ep.id();
         for addr in listed {
-            let id = addr.id;
-            if id <= own || self.peers.contains_key(&id) || !self.dialing.insert(id) {
-                continue;
+            // Lost peers wait for their turn in `expire`.
+            if addr.id > own && !self.redial.contains_key(&addr.id) {
+                self.dial(addr);
             }
-            let (ep, tx) = (self.ep.clone(), self.tx.clone());
-            self.helpers.spawn(async move {
-                let conn = match tokio::time::timeout(DIAL_TIMEOUT, ep.connect(addr, ALPN)).await {
-                    Ok(Ok(conn)) => Some(conn),
-                    Ok(Err(e)) => {
-                        info!("{}: could not connect: {e:#}", id.fmt_short());
-                        None
-                    }
-                    Err(_) => {
-                        info!("{}: connecting timed out", id.fmt_short());
-                        None
-                    }
-                };
-                let _ = tx.send(Msg::Dialed(id, conn));
-            });
         }
     }
 
-    /// Lets refused pieces be asked for again and sends slow playback pieces to the host too.
+    /// Schedules another dial to a lost peer if we are the dialing side and it is listed.
+    fn lost(&mut self, id: EndpointId) {
+        if id <= self.ep.id() || !self.is_listed(id) {
+            return;
+        }
+        let tries = self.redial.get(&id).map_or(0, |r| r.1);
+        let wait = REDIAL[tries.min(REDIAL.len() - 1)];
+        self.redial.insert(id, (Instant::now() + wait, tries + 1));
+    }
+
+    /// Dials `addr` unless already connected to it or dialing it.
+    fn dial(&mut self, addr: EndpointAddr) {
+        let id = addr.id;
+        if self.peers.contains_key(&id) || !self.dialing.insert(id) {
+            return;
+        }
+        let (ep, tx) = (self.ep.clone(), self.tx.clone());
+        self.helpers.spawn(async move {
+            let conn = match tokio::time::timeout(DIAL_TIMEOUT, ep.connect(addr, ALPN)).await {
+                Ok(Ok(conn)) => Some(conn),
+                Ok(Err(e)) => {
+                    info!("{}: could not connect: {e:#}", id.fmt_short());
+                    None
+                }
+                Err(_) => {
+                    info!("{}: connecting timed out", id.fmt_short());
+                    None
+                }
+            };
+            let _ = tx.send(Msg::Dialed(id, conn));
+        });
+    }
+
+    /// Lets refused pieces be asked for again, sends slow playback pieces to the host too
+    /// and dials lost peers whose wait is over.
     fn expire(&mut self) {
+        let now = Instant::now();
+        let due: Vec<EndpointAddr> = self
+            .listed
+            .borrow()
+            .iter()
+            .filter(|a| self.redial.get(&a.id).is_some_and(|r| r.0 <= now))
+            .cloned()
+            .collect();
+        for addr in due {
+            self.dial(addr);
+        }
         self.host_refused
             .retain(|_, at| at.elapsed() < REFUSED_RETRY);
         let slow: Vec<u32> = self

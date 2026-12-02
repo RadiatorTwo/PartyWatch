@@ -3,11 +3,12 @@ use partywatch::cache::{self, Cache};
 use partywatch::host::Room;
 use partywatch::piece::{PIECE_SIZE, piece_count, piece_span};
 use partywatch::proto::{self, ALPN, Ctl, Info, Open, State};
-use partywatch::swarm::Swarm;
+use partywatch::swarm::{Swarm, SwarmEvent};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc::{self, UnboundedReceiver};
+use tokio::sync::watch;
 
 const SIZE: u64 = 48 * PIECE_SIZE;
 const DONE_WITHIN: Duration = Duration::from_secs(60);
@@ -39,7 +40,7 @@ async fn room(tag: &str) -> (PathBuf, Vec<u8>, Endpoint, Room, watch::Sender<Sta
 
 /// Joins like a client: control handshake, `Ctl::Peers` into a watch, then the swarm.
 /// The endpoint is returned so a test can leave the room completely.
-async fn join_viewer(host: EndpointAddr, dir: &Path) -> (Swarm, Arc<Cache>, Endpoint) {
+async fn join_viewer(host: EndpointAddr, dir: &Path) -> Viewer {
     let ep = proto::bind(false, None).await.unwrap();
     let conn = ep.connect(host, ALPN).await.unwrap();
     let (mut send, mut ctl) = conn.open_bi().await.unwrap();
@@ -58,9 +59,26 @@ async fn join_viewer(host: EndpointAddr, dir: &Path) -> (Swarm, Arc<Cache>, Endp
         }
     });
     let cache = cache::create_in(dir, SIZE).unwrap();
-    let (events, _) = mpsc::unbounded_channel();
+    let (events, events_rx) = mpsc::unbounded_channel();
     let swarm = Swarm::start(ep.clone(), conn, cache.clone(), peers, events);
-    (swarm, cache, ep)
+    (swarm, cache, ep, events_rx)
+}
+
+type Viewer = (Swarm, Arc<Cache>, Endpoint, UnboundedReceiver<SwarmEvent>);
+
+/// Waits for a `Progress` event with `peers` connected viewers.
+async fn wait_peers(events: &mut UnboundedReceiver<SwarmEvent>, peers: usize) {
+    let wait = async {
+        while let Some(SwarmEvent::Progress { peers: n, .. }) = events.recv().await {
+            if n == peers {
+                return;
+            }
+        }
+        panic!("swarm events ended");
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .unwrap_or_else(|_| panic!("never had {peers} peers"));
 }
 
 async fn assert_complete(cache: &Cache, data: &[u8]) {
@@ -81,14 +99,14 @@ async fn three_viewers_get_identical_file_host_sends_little() {
     for _ in 0..3 {
         viewers.push(join_viewer(host.addr(), &dir).await);
     }
-    for (_, cache, _) in &viewers {
+    for (_, cache, _, _) in &viewers {
         assert_complete(cache, &data).await;
     }
     let sent = room.bytes_sent();
     println!("host sent {:.2}x the file size", sent as f64 / SIZE as f64);
     assert!(sent <= 3 * SIZE / 2, "host sent {sent} bytes");
 
-    for (swarm, _, ep) in viewers {
+    for (swarm, _, ep, _) in viewers {
         swarm.close().await;
         ep.close().await;
     }
@@ -99,7 +117,7 @@ async fn three_viewers_get_identical_file_host_sends_little() {
 #[tokio::test]
 async fn swarm_survives_peer_leaving() {
     let (dir, data, host, room, _state) = room("leave").await;
-    let (a, a_cache, a_ep) = join_viewer(host.addr(), &dir).await;
+    let (a, a_cache, a_ep, _) = join_viewer(host.addr(), &dir).await;
     let b = join_viewer(host.addr(), &dir).await;
     let c = join_viewer(host.addr(), &dir).await;
 
@@ -117,7 +135,30 @@ async fn swarm_survives_peer_leaving() {
     assert_complete(&b.1, &data).await;
     assert_complete(&c.1, &data).await;
 
-    for (swarm, _, ep) in [b, c] {
+    for (swarm, _, ep, _) in [b, c] {
+        swarm.close().await;
+        ep.close().await;
+    }
+    room.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn lost_peer_connection_is_redialed() {
+    let (dir, _, host, room, _state) = room("redial").await;
+    let a = join_viewer(host.addr(), &dir).await;
+    let b = join_viewer(host.addr(), &dir).await;
+    let (mut small, large) = if a.2.id() < b.2.id() { (a, b) } else { (b, a) };
+    wait_peers(&mut small.3, 1).await;
+
+    // A second connection from the dialing side replaces the swarm's one at the other
+    // side, which closes the original; then this one is closed too.
+    let extra = small.2.connect(large.2.addr(), ALPN).await.unwrap();
+    wait_peers(&mut small.3, 0).await;
+    extra.close(0u32.into(), b"test");
+    wait_peers(&mut small.3, 1).await;
+
+    for (swarm, _, ep, _) in [small, large] {
         swarm.close().await;
         ep.close().await;
     }
