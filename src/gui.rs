@@ -59,6 +59,8 @@ enum View {
     Joined {
         name: Option<String>,
         link: Option<Link>,
+        /// Percent in the cache and connected other viewers.
+        progress: Option<(u8, usize)>,
         host_ended: bool,
     },
 }
@@ -175,6 +177,7 @@ impl App {
         self.view = View::Joined {
             name: None,
             link: None,
+            progress: None,
             host_ended: false,
         };
     }
@@ -219,11 +222,13 @@ impl App {
                 View::Joined {
                     name,
                     link,
+                    progress,
                     host_ended,
                 },
             ) => match ev {
                 ClientEvent::Connected { name: n } => *name = Some(n),
                 ClientEvent::Link(l) => *link = l,
+                ClientEvent::Progress { percent, peers } => *progress = Some((percent, peers)),
                 ClientEvent::HostEnded => *host_ended = true,
             },
             _ => {}
@@ -338,6 +343,7 @@ impl eframe::App for App {
             View::Joined {
                 name,
                 link,
+                progress,
                 host_ended,
             } => {
                 let status = match (host_ended, name, link) {
@@ -349,6 +355,9 @@ impl eframe::App for App {
                 ui.heading(status);
                 if let Some(n) = name {
                     ui.label(format!("Film: {n}"));
+                }
+                if let Some((p, n)) = progress {
+                    ui.label(format!("Vorgeladen: {p} % · {n} Mit-Zuschauer"));
                 }
                 ui.add_space(8.0);
                 let label = if *host_ended { "Zurück" } else { "Verlassen" };

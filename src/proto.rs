@@ -1,6 +1,5 @@
 //! Wire protocol. Every bi stream starts with one `Open` frame from the client.
 //! Control stream: host answers `Info`, then sends `Ctl` messages until the end.
-//! Read stream: host answers with raw file bytes, then finishes.
 //! Piece stream: answer is a `PieceStatus`, then the piece bytes if `Ok`.
 
 use crate::piece::Bitmap;
@@ -26,10 +25,6 @@ pub enum Open {
     Piece {
         index: u32,
         need: Need,
-    },
-    Read {
-        offset: u64,
-        len: u64,
     },
 }
 

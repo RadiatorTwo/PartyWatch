@@ -38,7 +38,8 @@ Strg+C beendet sauber.
 
 - **Verbindung:** [iroh](https://iroh.computer) (QUIC). Hole Punching, Relay von n0 als Fallback.
 - **Code:** Der Host würfelt 8 Zeichen (40 Bit) und leitet daraus seinen iroh-Schlüssel ab. Der Client berechnet aus dem Code dieselbe Endpoint-ID und findet den Host über den n0-DNS (pkarr). Im DNS steht nur die Relay-Adresse, nicht die IP. Wer den Code kennt, kann beitreten; pro Sitzung gibt es einen neuen.
-- **Video:** Der Client startet einen HTTP-Proxy auf `127.0.0.1`. mpv liest die Datei darüber; jeder HTTP-Range-Request wird zu einem QUIC-Stream zum Host. Kein Re-Encoding.
+- **Video:** Der Client lädt den Film in 1-MiB-Stücken in eine temporäre Datei und startet einen HTTP-Server auf `127.0.0.1`. mpv liest die Datei von dort; jeder HTTP-Range-Request wird aus den vorhandenen Stücken bedient, fehlende werden mit Vorrang geholt. Kein Re-Encoding.
+- **P2P-Verteilung:** Die Zuschauer tauschen die Stücke untereinander über direkte Verbindungen aus. Der Host schickt jedes Stück möglichst nur einmal, den Rest holen sich die Zuschauer voneinander. Der Upload des Hosts reicht damit meist schon für wenige Zuschauer.
 - **Sync:** Der Host sendet alle 0,5 s Position und Pause-Status. Beim Beitritt springt der Client direkt an die Position, danach korrigiert er:
   - unter 0,3 s: nichts
   - 0,3–3 s: Geschwindigkeit 0,90–1,10
@@ -55,5 +56,7 @@ Ergibt `target/release/partywatch.exe` (Fenster) und `partywatch-cli.exe`.
 
 ## Grenzen
 
-- Der Upload des Hosts muss für Dateibitrate × Anzahl Zuschauer reichen.
+- Jeder Zuschauer braucht temporären Speicherplatz in Höhe der Filmgröße (`%TEMP%\partywatch`). Die Datei wird beim Beenden gelöscht.
+- Alle Teilnehmer brauchen dieselbe, neue Version; ältere Versionen können nicht beitreten.
+- Sehen mehrere Zuschauer hinter demselben NAT oder nur über Relay zu, fällt der Austausch untereinander langsamer aus; der Host liefert dann mehr selbst.
 - Die `mpv.conf` jedes Nutzers gilt mit. `loop-file=inf` beim Host lässt den Film für alle wiederholen.

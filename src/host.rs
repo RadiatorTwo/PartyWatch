@@ -9,17 +9,15 @@ use iroh::endpoint::{Connection, SendStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use iroh_tickets::endpoint::EndpointTicket;
 use std::io::{Read, Seek};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{broadcast, mpsc::UnboundedSender, watch};
 use tokio::task::JoinSet;
 use tracing::warn;
 
 const POLL: Duration = Duration::from_millis(500);
-const CHUNK: usize = 256 * 1024;
 const PUBLISH_BUDGET: Duration = Duration::from_secs(15);
 const LINK_EVERY: Duration = Duration::from_secs(1);
 /// Prefetch pieces the host sends at once; playback pieces are not limited.
@@ -127,14 +125,13 @@ impl Room {
         let ledger = Arc::new(Mutex::new(Ledger::new(piece_count(info.size))));
         let bytes_sent = Arc::new(AtomicU64::new(0));
         let store = HostStore {
-            file: file.clone(),
+            file,
             size: info.size,
             ledger: ledger.clone(),
             bytes_sent: bytes_sent.clone(),
         };
         let shared = Arc::new(Shared {
             info,
-            file,
             state,
             events,
             ledger,
@@ -161,7 +158,6 @@ impl Room {
 /// Everything the viewer connections of one room share.
 struct Shared {
     info: Info,
-    file: PathBuf,
     state: watch::Receiver<State>,
     events: UnboundedSender<HostEvent>,
     ledger: Arc<Mutex<Ledger>>,
@@ -241,9 +237,6 @@ async fn viewer(conn: Connection, shared: Arc<Shared>) {
         async move {
             match open {
                 Open::Control { addr } => control(&conn, &mut send, &shared, addr).await,
-                Open::Read { offset, len } => {
-                    read_range(&mut send, &shared.file, offset, len).await
-                }
                 _ => Err(anyhow::anyhow!("unsupported request")),
             }
         }
@@ -322,20 +315,4 @@ async fn send_ctl(send: &mut SendStream, id: EndpointId, shared: &Shared) -> Res
         };
         proto::write_msg(send, &msg).await?;
     }
-}
-
-async fn read_range(send: &mut SendStream, file: &Path, offset: u64, len: u64) -> Result<()> {
-    let mut f = tokio::fs::File::open(file).await?;
-    f.seek(std::io::SeekFrom::Start(offset)).await?;
-    let mut f = f.take(len);
-    let mut buf = vec![0; CHUNK];
-    loop {
-        let n = f.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        send.write_all(&buf[..n]).await?;
-    }
-    send.finish()?;
-    Ok(())
 }

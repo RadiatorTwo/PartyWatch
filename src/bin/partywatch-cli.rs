@@ -61,6 +61,7 @@ async fn main() -> anyhow::Result<()> {
             let (tx, mut rx) = mpsc::unbounded_channel();
             tokio::spawn(async move {
                 let mut last = None;
+                let mut shown = (None, 0);
                 while let Some(ev) = rx.recv().await {
                     match ev {
                         ClientEvent::Connected { name } => info!("connected, host plays {name}"),
@@ -69,6 +70,14 @@ async fn main() -> anyhow::Result<()> {
                             info!("link: {}", link.map_or("unknown".into(), |l| l.to_string()));
                         }
                         ClientEvent::Link(_) => {}
+                        ClientEvent::Progress { percent, peers } => {
+                            // Log in 10 % steps and when the peer count changes.
+                            let now = (Some(percent / 10), peers);
+                            if now != shown {
+                                shown = now;
+                                info!("preloaded {percent} %, {peers} other viewers");
+                            }
+                        }
                         ClientEvent::HostEnded => info!("host ended the session"),
                     }
                 }

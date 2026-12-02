@@ -131,19 +131,6 @@ async fn prefetch_piece_served_once() {
     assert_eq!(got, Err(PieceStatus::Missing));
     assert_eq!(room.bytes_sent(), 2 * PIECE_SIZE);
 
-    // The current client still streams byte ranges.
-    let (mut send, mut recv) = b.open_bi().await.unwrap();
-    proto::write_msg(
-        &mut send,
-        &Open::Read {
-            offset: 10,
-            len: 100,
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(recv.read_to_end(1000).await.unwrap(), &data[10..110]);
-
     let peers = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Ctl::Peers(p) = proto::read_msg(&mut b_ctl).await.unwrap()
