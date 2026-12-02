@@ -304,7 +304,13 @@ mod tests {
     #[test]
     fn write_last_piece_of_large_file_is_fast() {
         let size = 8u64 << 30;
-        let cache = create_in(&test_dir(), size).unwrap();
+        let dir = test_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        if free_space(&dir).unwrap() < size {
+            eprintln!("skipped: less than 8 GiB free in {}", dir.display());
+            return;
+        }
+        let cache = create_in(&dir, size).unwrap();
         let last = piece_count(size) - 1;
         let (_, len) = piece_span(size, last);
         let start = std::time::Instant::now();
