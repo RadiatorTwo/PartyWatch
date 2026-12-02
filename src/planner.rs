@@ -52,6 +52,7 @@ fn direct_peer(v: &View, index: u32) -> Option<usize> {
 /// Picks the next piece to request and from whom; call repeatedly until `None`.
 pub fn next(v: &View) -> Option<Request> {
     let end = v.play.saturating_add(URGENT_WINDOW).min(v.mine.len());
+    // host_refused is intentionally not consulted here: the host always serves Playback.
     let urgent: Vec<u32> = (v.play..end).filter(|&i| !v.mine.has(i)).collect();
     for &index in urgent.iter().filter(|i| !v.in_flight.contains(i)) {
         let src = match direct_peer(v, index) {
@@ -175,12 +176,12 @@ mod tests {
     fn prefetch_rarest_first() {
         let mine = bm(40, 0..16);
         let a = bm(40, [20, 21]);
-        let b = bm(40, [21]);
+        let b = bm(40, [20]);
         let r = run(&mine, &[], &[], 4, &[peer(&a, true, 0), peer(&b, true, 0)]);
         assert_eq!(
             r,
             Some(Request {
-                index: 20,
+                index: 21,
                 src: Src::Peer(0),
                 need: Need::Prefetch
             })
@@ -228,11 +229,20 @@ mod tests {
 
     #[test]
     fn urgent_skips_piece_without_source() {
-        // Piece 0 is in flight, piece 1 has no free source -> None; piece 2 only peer-available.
+        // Piece 1 has no source (host full, no peer owns it); piece 2 is available from a peer.
         let mine = bm(40, (3..40).chain([0]));
         let only2 = bm(40, [2]);
-        let r = run(&mine, &[0], &[], 4, &[peer(&only2, true, 0)]);
+        let r = run(&mine, &[], &[], 4, &[peer(&only2, true, 0)]);
         assert_eq!(r.map(|r| r.index), Some(2));
+    }
+
+    #[test]
+    fn unsourced_urgent_piece_blocks_prefetch() {
+        // Piece 1 is urgent without a source; piece 20 has a source but must wait.
+        let mine = bm(40, (0..40).filter(|&i| i != 1 && i != 20));
+        let only20 = bm(40, [20]);
+        let r = run(&mine, &[], &[], 4, &[peer(&only20, true, 0)]);
+        assert_eq!(r, None);
     }
 
     #[test]
