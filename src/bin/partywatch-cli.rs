@@ -99,9 +99,10 @@ Ticket: {ticket}
                 warn!("code may not resolve (no relay or DNS not confirmed); use the ticket");
             }
         }
-        HostEvent::Viewer { id, link } => {
-            tracing::debug!("{id}: {}", link.map_or("unknown".into(), |l| l.to_string()))
-        }
+        HostEvent::Viewer { id, link, progress } => tracing::debug!(
+            "{id}: {} · {progress} %",
+            link.map_or("unknown".into(), |l| l.to_string())
+        ),
         HostEvent::ViewerLeft { id } => info!("{id} left"),
     }
 }

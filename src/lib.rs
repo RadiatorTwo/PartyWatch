@@ -8,3 +8,4 @@ pub mod mpv;
 pub mod piece;
 pub mod planner;
 pub mod proto;
+pub mod serve;

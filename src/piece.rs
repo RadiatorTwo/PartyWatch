@@ -18,9 +18,34 @@ pub fn piece_at(offset: u64) -> u32 {
 
 /// Which pieces of a file are present.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "WireBitmap")]
 pub struct Bitmap {
     len: u32,
     bits: Vec<u8>,
+}
+
+/// A bitmap as received from a peer, not yet checked.
+#[derive(Deserialize)]
+struct WireBitmap {
+    len: u32,
+    bits: Vec<u8>,
+}
+
+impl TryFrom<WireBitmap> for Bitmap {
+    type Error = &'static str;
+
+    /// Rejects a wrong byte count; clears bits past `len`.
+    fn try_from(WireBitmap { len, mut bits }: WireBitmap) -> Result<Self, Self::Error> {
+        if bits.len() != (len as usize).div_ceil(8) {
+            return Err("bitmap byte count does not match its length");
+        }
+        if len % 8 != 0
+            && let Some(last) = bits.last_mut()
+        {
+            *last &= (1 << (len % 8)) - 1;
+        }
+        Ok(Self { len, bits })
+    }
 }
 
 impl Bitmap {
@@ -101,5 +126,19 @@ mod tests {
         assert_eq!(Bitmap::empty(0).percent(), 100);
         let wire = postcard::to_allocvec(&b).unwrap();
         assert_eq!(postcard::from_bytes::<Bitmap>(&wire).unwrap(), b);
+    }
+
+    #[test]
+    fn bitmap_from_wire_is_checked() {
+        #[derive(Serialize)]
+        struct Raw {
+            len: u32,
+            bits: Vec<u8>,
+        }
+        let wire = |len, bits| postcard::to_allocvec(&Raw { len, bits }).unwrap();
+        assert!(postcard::from_bytes::<Bitmap>(&wire(1000, vec![])).is_err());
+        let b = postcard::from_bytes::<Bitmap>(&wire(3, vec![0xff])).unwrap();
+        assert_eq!(b.count(), 3);
+        assert!(b.is_complete());
     }
 }

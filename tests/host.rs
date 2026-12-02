@@ -1,0 +1,115 @@
+use iroh::endpoint::{Connection, RecvStream, SendStream};
+use partywatch::host::{HostEvent, Room};
+use partywatch::piece::{Bitmap, PIECE_SIZE};
+use partywatch::proto::{self, ALPN, Ctl, Info, Need, Open, PieceStatus, State};
+use partywatch::serve;
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc, watch};
+
+/// A raw viewer: endpoint, connection, and its control stream after `Info` and the first `Ctl`.
+async fn viewer(
+    host: iroh::EndpointAddr,
+) -> (iroh::Endpoint, Connection, (SendStream, RecvStream)) {
+    let ep = proto::bind(false, None).await.unwrap();
+    let conn = ep.connect(host, ALPN).await.unwrap();
+    let (mut send, mut ctl) = conn.open_bi().await.unwrap();
+    proto::write_msg(&mut send, &Open::Control { addr: ep.addr() })
+        .await
+        .unwrap();
+    let info: Info = proto::read_msg(&mut ctl).await.unwrap();
+    assert_eq!(info.size, 3 * PIECE_SIZE);
+    let _: Ctl = proto::read_msg(&mut ctl).await.unwrap();
+    (ep, conn, (send, ctl))
+}
+
+#[tokio::test]
+async fn prefetch_piece_served_once() {
+    let dir = std::env::temp_dir().join(format!("pw-host-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("film.bin");
+    let data: Vec<u8> = (0..3 * PIECE_SIZE)
+        .map(|i| (i * 31 + i / 7) as u8)
+        .collect();
+    std::fs::write(&path, &data).unwrap();
+
+    let host = proto::bind(false, None).await.unwrap();
+    let (_state_tx, state) = watch::channel(State {
+        pos: 0.0,
+        paused: true,
+    });
+    let (events, mut events_rx) = mpsc::unbounded_channel();
+    let info = Info {
+        name: "film.bin".into(),
+        size: 3 * PIECE_SIZE,
+    };
+    let room = Room::open(host.clone(), path.clone(), info, state, events);
+
+    let (a_ep, a, _a_ctl) = viewer(host.addr()).await;
+    let (_b_ep, b, (_b_send, mut b_ctl)) = viewer(host.addr()).await;
+
+    let piece = &data[PIECE_SIZE as usize..2 * PIECE_SIZE as usize];
+    let got = proto::fetch_piece(&a, 1, Need::Prefetch, PIECE_SIZE)
+        .await
+        .unwrap();
+    assert_eq!(got.as_deref(), Ok(piece));
+    let got = proto::fetch_piece(&b, 1, Need::Prefetch, PIECE_SIZE)
+        .await
+        .unwrap();
+    assert_eq!(got, Err(PieceStatus::Elsewhere));
+    let got = proto::fetch_piece(&b, 1, Need::Playback, PIECE_SIZE)
+        .await
+        .unwrap();
+    assert_eq!(got.as_deref(), Ok(piece));
+    let got = proto::fetch_piece(&b, 3, Need::Playback, PIECE_SIZE)
+        .await
+        .unwrap();
+    assert_eq!(got, Err(PieceStatus::Missing));
+    assert_eq!(room.bytes_sent(), 2 * PIECE_SIZE);
+
+    // The current client still streams byte ranges.
+    let (mut send, mut recv) = b.open_bi().await.unwrap();
+    proto::write_msg(
+        &mut send,
+        &Open::Read {
+            offset: 10,
+            len: 100,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(recv.read_to_end(1000).await.unwrap(), &data[10..110]);
+
+    let peers = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ctl::Peers(p) = proto::read_msg(&mut b_ctl).await.unwrap()
+                && !p.is_empty()
+            {
+                return p;
+            }
+        }
+    })
+    .await
+    .expect("no peer list");
+    assert!(peers.iter().any(|p| p.id == a_ep.id()));
+
+    // A tells the host it has everything; the host reports A at 100 %.
+    let (_updates_tx, updates) = broadcast::channel(1);
+    let a2 = a.clone();
+    tokio::spawn(async move { serve::send_haves(&a2, Bitmap::full(3), updates).await });
+    let a_id = a_ep.id().fmt_short().to_string();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = events_rx.recv().await {
+            if let HostEvent::Viewer { id, progress, .. } = ev
+                && id == a_id
+                && progress == 100
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("progress not reported");
+
+    room.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

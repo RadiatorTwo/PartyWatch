@@ -53,7 +53,8 @@ enum View {
     Hosting {
         name: String,
         ready: Option<Ready>,
-        viewers: BTreeMap<String, Option<Link>>,
+        /// Link and progress in percent per viewer.
+        viewers: BTreeMap<String, (Option<Link>, u8)>,
     },
     Joined {
         name: Option<String>,
@@ -206,8 +207,8 @@ impl App {
                         published,
                     })
                 }
-                HostEvent::Viewer { id, link } => {
-                    viewers.insert(id, link);
+                HostEvent::Viewer { id, link, progress } => {
+                    viewers.insert(id, (link, progress));
                 }
                 HostEvent::ViewerLeft { id } => {
                     viewers.remove(&id);
@@ -325,9 +326,9 @@ impl eframe::App for App {
                 if viewers.is_empty() {
                     ui.weak("Noch niemand da");
                 }
-                for (id, link) in viewers {
-                    let state = link.map_or("verbinde…".into(), |l| l.to_string());
-                    ui.label(format!("{id}  –  {state}"));
+                for (id, (link, progress)) in viewers {
+                    let link = link.map_or("verbinde…".into(), |l| l.to_string());
+                    ui.label(format!("{id}: {link} · {progress} %"));
                 }
                 ui.add_space(8.0);
                 if ui.button("Beenden").clicked() {
