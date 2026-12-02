@@ -3,6 +3,7 @@ use partywatch::client::{self, ClientEvent};
 use partywatch::code::JoinTarget;
 use partywatch::host::{self, HostEvent};
 use partywatch::mpv;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -50,8 +51,9 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Host { file } => {
             let (tx, mut rx) = mpsc::unbounded_channel();
             tokio::spawn(async move {
+                let mut shown = HashMap::new();
                 while let Some(ev) = rx.recv().await {
-                    print_host(ev);
+                    print_host(ev, &mut shown);
                 }
             });
             host::run(file, relay, &mpv, tx, ctrl_c()).await
@@ -91,7 +93,8 @@ async fn ctrl_c() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-fn print_host(ev: HostEvent) {
+/// `shown`: the 10 % step last logged per viewer.
+fn print_host(ev: HostEvent, shown: &mut HashMap<String, u8>) {
     match ev {
         HostEvent::Ready {
             code,
@@ -108,10 +111,40 @@ Ticket: {ticket}
                 warn!("code may not resolve (no relay or DNS not confirmed); use the ticket");
             }
         }
-        HostEvent::Viewer { id, link, progress } => tracing::debug!(
-            "{id}: {} · {progress} %",
-            link.map_or("unknown".into(), |l| l.to_string())
-        ),
-        HostEvent::ViewerLeft { id } => info!("{id} left"),
+        HostEvent::Viewer { id, link, progress } => {
+            tracing::debug!(
+                "{id}: {} · {progress} %",
+                link.map_or("unknown".into(), |l| l.to_string())
+            );
+            if progress_step(shown, &id, progress) {
+                info!("{id} preloaded {progress} %");
+            }
+        }
+        HostEvent::ViewerLeft { id } => {
+            shown.remove(&id);
+            info!("{id} left");
+        }
+    }
+}
+
+/// True when `progress` reached another 10 % step for viewer `id`.
+fn progress_step(shown: &mut HashMap<String, u8>, id: &str, progress: u8) -> bool {
+    let step = progress / 10;
+    shown.insert(id.to_string(), step) != Some(step)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_logged_on_10_percent_steps() {
+        let mut shown = HashMap::new();
+        let logged: Vec<u8> = [0, 5, 9, 10, 15, 31, 31, 100]
+            .into_iter()
+            .filter(|&p| progress_step(&mut shown, "a", p))
+            .collect();
+        assert_eq!(logged, [0, 10, 31, 100]);
+        assert!(progress_step(&mut shown, "b", 50));
     }
 }
