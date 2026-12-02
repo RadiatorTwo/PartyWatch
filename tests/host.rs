@@ -22,9 +22,18 @@ async fn viewer(
     (ep, conn, (send, ctl))
 }
 
-#[tokio::test]
-async fn prefetch_piece_served_once() {
-    let dir = std::env::temp_dir().join(format!("pw-host-{}", std::process::id()));
+/// A 3-piece film in its own temp dir, and a room serving it.
+async fn room(
+    tag: &str,
+) -> (
+    std::path::PathBuf,
+    Vec<u8>,
+    iroh::Endpoint,
+    Room,
+    mpsc::UnboundedReceiver<HostEvent>,
+    watch::Sender<State>,
+) {
+    let dir = std::env::temp_dir().join(format!("pw-host-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("film.bin");
     let data: Vec<u8> = (0..3 * PIECE_SIZE)
@@ -33,16 +42,46 @@ async fn prefetch_piece_served_once() {
     std::fs::write(&path, &data).unwrap();
 
     let host = proto::bind(false, None).await.unwrap();
-    let (_state_tx, state) = watch::channel(State {
+    // The sender must stay alive: the host ends control streams when it is dropped.
+    let (state_tx, state) = watch::channel(State {
         pos: 0.0,
         paused: true,
     });
-    let (events, mut events_rx) = mpsc::unbounded_channel();
+    let (events, events_rx) = mpsc::unbounded_channel();
     let info = Info {
         name: "film.bin".into(),
         size: 3 * PIECE_SIZE,
     };
-    let room = Room::open(host.clone(), path.clone(), info, state, events);
+    let room = Room::open(host.clone(), path, info, state, events);
+    (dir, data, host, room, events_rx, state_tx)
+}
+
+#[tokio::test]
+async fn spoofed_address_is_rejected() {
+    let (dir, _, host, room, _events, _state) = room("spoof").await;
+
+    let ep = proto::bind(false, None).await.unwrap();
+    let conn = ep.connect(host.addr(), ALPN).await.unwrap();
+    let (mut send, mut ctl) = conn.open_bi().await.unwrap();
+    let foreign = iroh::EndpointAddr::new(iroh::SecretKey::generate().public());
+    proto::write_msg(&mut send, &Open::Control { addr: foreign })
+        .await
+        .unwrap();
+    assert!(proto::read_msg::<Info>(&mut ctl).await.is_err());
+
+    let (_b_ep, _b, (_b_send, mut b_ctl)) = viewer(host.addr()).await;
+    match proto::read_msg(&mut b_ctl).await.unwrap() {
+        Ctl::Peers(p) => assert!(p.is_empty(), "spoofed viewer listed: {p:?}"),
+        Ctl::State(_) => panic!("expected the first peer list"),
+    }
+
+    room.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn prefetch_piece_served_once() {
+    let (dir, data, host, room, mut events_rx, _state) = room("prefetch").await;
 
     let (a_ep, a, _a_ctl) = viewer(host.addr()).await;
     let (_b_ep, b, (_b_send, mut b_ctl)) = viewer(host.addr()).await;

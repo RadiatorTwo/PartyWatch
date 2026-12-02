@@ -280,6 +280,12 @@ async fn control(
     addr: EndpointAddr,
 ) -> Result<()> {
     let id = conn.remote_id();
+    if addr.id != id {
+        // Others would dial and allow this address under a foreign id.
+        warn!("{}: rejected address for foreign id", id.fmt_short());
+        conn.close(1u32.into(), b"address id mismatch");
+        anyhow::bail!("address id mismatch");
+    }
     shared.ledger.lock().unwrap().join(id);
     shared.peers.send_modify(|p| {
         p.retain(|(p, _)| *p != id);
