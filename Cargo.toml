@@ -30,3 +30,6 @@ path = "src/main.rs"
 [[bin]]
 name = "partywatch-cli"
 path = "src/bin/partywatch-cli.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_Ioctl"] }

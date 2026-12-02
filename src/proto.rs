@@ -3,10 +3,10 @@
 //! Read stream: host answers with raw file bytes, then finishes.
 //! Piece stream: answer is a `PieceStatus`, then the piece bytes if `Ok`.
 
+use crate::piece::Bitmap;
 use anyhow::{Result, bail};
 use futures_util::StreamExt;
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
-use crate::piece::Bitmap;
 use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt;
@@ -18,11 +18,19 @@ const MAX_MSG: usize = 64 * 1024;
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Open {
     /// Viewer to host only. `addr` lets the host pass the viewer on to others.
-    Control { addr: EndpointAddr },
+    Control {
+        addr: EndpointAddr,
+    },
     /// Sender's possession: one `Have::All`, then `Have::One` per new piece.
     Have,
-    Piece { index: u32, need: Need },
-    Read { offset: u64, len: u64 },
+    Piece {
+        index: u32,
+        need: Need,
+    },
+    Read {
+        offset: u64,
+        len: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
