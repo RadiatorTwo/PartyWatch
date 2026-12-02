@@ -1,22 +1,55 @@
 //! Wire protocol. Every bi stream starts with one `Open` frame from the client.
-//! Control stream: host answers `Info`, then sends `State` until the end.
+//! Control stream: host answers `Info`, then sends `Ctl` messages until the end.
 //! Read stream: host answers with raw file bytes, then finishes.
+//! Piece stream: answer is a `PieceStatus`, then the piece bytes if `Ok`.
 
 use anyhow::{Result, bail};
 use futures_util::StreamExt;
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
-use iroh::{Endpoint, RelayMode, SecretKey};
+use crate::piece::Bitmap;
+use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt;
 use std::time::Duration;
 
-pub const ALPN: &[u8] = b"partywatch/1";
+pub const ALPN: &[u8] = b"partywatch/2";
 const MAX_MSG: usize = 64 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Open {
-    Control,
+    /// Viewer to host only. `addr` lets the host pass the viewer on to others.
+    Control { addr: EndpointAddr },
+    /// Sender's possession: one `Have::All`, then `Have::One` per new piece.
+    Have,
+    Piece { index: u32, need: Need },
     Read { offset: u64, len: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Need {
+    Playback,
+    Prefetch,
+    PrefetchNoDirectPeer,
+}
+
+/// Host to viewer after `Info`.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Ctl {
+    State(State),
+    Peers(Vec<EndpointAddr>),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Have {
+    All(Bitmap),
+    One(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum PieceStatus {
+    Ok,
+    Missing,
+    Elsewhere,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -112,6 +145,36 @@ pub async fn read_msg<T: DeserializeOwned>(s: &mut RecvStream) -> Result<T> {
     Ok(postcard::from_bytes(&body)?)
 }
 
+/// Asks for one piece. Inner `Err` is the sender's refusal.
+pub async fn fetch_piece(
+    conn: &Connection,
+    index: u32,
+    need: Need,
+    len: u64,
+) -> Result<Result<Vec<u8>, PieceStatus>> {
+    let (mut send, mut recv) = conn.open_bi().await?;
+    write_msg(&mut send, &Open::Piece { index, need }).await?;
+    send.finish()?;
+    let status: PieceStatus = read_msg(&mut recv).await?;
+    if status != PieceStatus::Ok {
+        return Ok(Err(status));
+    }
+    let bytes = recv.read_to_end(len as usize).await?;
+    if bytes.len() as u64 != len {
+        bail!("piece {index}: got {} bytes, expected {len}", bytes.len());
+    }
+    Ok(Ok(bytes))
+}
+
+pub async fn send_piece(send: &mut SendStream, status: PieceStatus, bytes: &[u8]) -> Result<()> {
+    write_msg(send, &status).await?;
+    if status == PieceStatus::Ok {
+        send.write_all(bytes).await?;
+    }
+    send.finish()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +198,31 @@ mod tests {
             .to_string(),
             "Relay, 120 ms"
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_piece_roundtrip() {
+        let server = bind(false, None).await.unwrap();
+        let client = bind(false, None).await.unwrap();
+        let server_addr = server.addr();
+        tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                let Ok(Open::Piece { index, .. }) = read_msg(&mut recv).await else {
+                    return;
+                };
+                let _ = if index == 0 {
+                    send_piece(&mut send, PieceStatus::Ok, &[7; 100]).await
+                } else {
+                    send_piece(&mut send, PieceStatus::Elsewhere, &[]).await
+                };
+            }
+        });
+        let conn = client.connect(server_addr, ALPN).await.unwrap();
+        let got = fetch_piece(&conn, 0, Need::Prefetch, 100).await.unwrap();
+        assert_eq!(got, Ok(vec![7; 100]));
+        let got = fetch_piece(&conn, 1, Need::Prefetch, 100).await.unwrap();
+        assert_eq!(got, Err(PieceStatus::Elsewhere));
+        assert!(fetch_piece(&conn, 0, Need::Prefetch, 99).await.is_err());
     }
 }

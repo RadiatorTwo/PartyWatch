@@ -1,6 +1,6 @@
 use crate::code::RoomCode;
 use crate::mpv::{Launch, Mpv};
-use crate::proto::{self, Info, Link, Open, State};
+use crate::proto::{self, Ctl, Info, Link, Open, State};
 use anyhow::{Context, Result};
 use iroh::Endpoint;
 use iroh::endpoint::{Connection, SendStream};
@@ -155,8 +155,9 @@ async fn serve(
         let (rx, info, file) = (rx.clone(), info.clone(), file.clone());
         streams.spawn(async move {
             let res = match proto::read_msg::<Open>(&mut recv).await {
-                Ok(Open::Control) => control(&mut send, rx, &info).await,
+                Ok(Open::Control { .. }) => control(&mut send, rx, &info).await,
                 Ok(Open::Read { offset, len }) => read_range(&mut send, &file, offset, len).await,
+                Ok(_) => Err(anyhow::anyhow!("unsupported request")),
                 Err(e) => Err(e),
             };
             if let Err(e) = res {
@@ -172,7 +173,7 @@ async fn control(send: &mut SendStream, mut rx: watch::Receiver<State>, info: &I
     proto::write_msg(send, info).await?;
     loop {
         let state = *rx.borrow_and_update();
-        proto::write_msg(send, &state).await?;
+        proto::write_msg(send, &Ctl::State(state)).await?;
         rx.changed().await?;
     }
 }

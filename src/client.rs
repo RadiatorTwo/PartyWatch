@@ -1,6 +1,6 @@
 use crate::code::JoinTarget;
 use crate::mpv::{Launch, Mpv};
-use crate::proto::{self, Info, Link, Open, State};
+use crate::proto::{self, Ctl, Info, Link, Open, State};
 use anyhow::{Context, Result, bail};
 use axum::body::Body;
 use axum::extract::State as Ext;
@@ -56,7 +56,7 @@ pub async fn run(
         .context(UNREACHABLE)?
         .context(UNREACHABLE)?;
     let (mut send, mut ctl) = conn.open_bi().await?;
-    proto::write_msg(&mut send, &Open::Control).await?;
+    proto::write_msg(&mut send, &Open::Control { addr: ep.addr() }).await?;
     let info: Info = proto::read_msg(&mut ctl).await?;
     let _ = events.send(ClientEvent::Connected {
         name: info.name.clone(),
@@ -98,11 +98,15 @@ pub async fn run(
     while player.is_alive() {
         let msg = tokio::select! {
             _ = &mut stop => break,
-            msg = proto::read_msg::<State>(&mut ctl) => msg,
+            msg = proto::read_msg::<Ctl>(&mut ctl) => msg,
         };
-        let Ok(host) = msg else {
-            let _ = events.send(ClientEvent::HostEnded);
-            break;
+        let host = match msg {
+            Ok(Ctl::State(host)) => host,
+            Ok(Ctl::Peers(_)) => continue,
+            Err(_) => {
+                let _ = events.send(ClientEvent::HostEnded);
+                break;
+            }
         };
         // Skip corrections while mpv is still loading or catching up after a seek.
         let busy = player.get_bool("seeking").await.unwrap_or(true)
