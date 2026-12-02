@@ -4,9 +4,12 @@ Gemeinsam Filme schauen über das Internet, ohne eigenen Server. Ein Host spielt
 
 ## Installation (Windows)
 
-1. ZIP vom [neuesten Release](https://github.com/RadiatorTwo/PartyWatch/releases/latest) entpacken.
-2. [mpv](https://mpv.io/installation/) besorgen und `mpv.exe` in denselben Ordner wie `partywatch.exe` legen. Alternativ: mpv im `PATH` oder Umgebungsvariable `PARTYWATCH_MPV` auf den Pfad setzen.
-3. `partywatch.exe` starten.
+1. `PartyWatch-vX.Y.Z-windows-x64.zip` vom [neuesten Release](https://github.com/RadiatorTwo/PartyWatch/releases/latest) entpacken. mpv liegt schon im Unterordner `mpv\`.
+2. `partywatch.exe` starten.
+
+PartyWatch sucht mpv in dieser Reihenfolge: Umgebungsvariable `PARTYWATCH_MPV`, `mpv\mpv.exe` neben dem Programm, `mpv.exe` neben dem Programm, `mpv` im `PATH`.
+
+Das mitgelieferte mpv ist ein unveränderter Build von [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake) und steht unter der GPL (Lizenz und Quellen in `mpv\`).
 
 ## Benutzung
 
@@ -18,7 +21,7 @@ Das Fenster zeigt pro Verbindung, ob sie **direkt** oder über ein **Relay** lä
 
 ## Kommandozeile
 
-`partywatch-cli.exe` für Tests und Skripte:
+`partywatch-cli.exe` für Tests und Skripte, als eigenes ZIP `PartyWatch-cli-vX.Y.Z-windows-x64.zip` (ohne mpv; `--mpv <pfad>` angeben, mpv in den `PATH` legen oder die CLI in den Ordner der Fenster-Version kopieren):
 
 ```
 partywatch-cli host "C:\Filme\film.mkv"

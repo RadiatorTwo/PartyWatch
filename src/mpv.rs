@@ -119,13 +119,17 @@ impl Mpv {
     }
 }
 
-/// mpv shipped in the same folder as partywatch, else plain `mpv` from PATH.
+/// mpv shipped with partywatch (in `mpv\` or next to the program), else plain `mpv` from PATH.
 pub fn bundled_or_path() -> String {
     let name = if cfg!(windows) { "mpv.exe" } else { "mpv" };
     std::env::current_exe()
         .ok()
-        .and_then(|exe| Some(exe.parent()?.join(name)))
-        .filter(|p| p.is_file())
+        .and_then(|exe| {
+            let dir = exe.parent()?;
+            [dir.join("mpv").join(name), dir.join(name)]
+                .into_iter()
+                .find(|p| p.is_file())
+        })
         .map_or_else(|| "mpv".into(), |p| p.display().to_string())
 }
 
