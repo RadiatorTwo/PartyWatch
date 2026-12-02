@@ -125,6 +125,9 @@ pub async fn run(
         mpv,
         &[
             &url,
+            // Pieces are prefetched locally; without mpv's own cache its HTTP reads, and
+            // so the urgent playback requests, stay near the real playback position.
+            "--cache=no",
             "--pause",
             "--keep-open=yes",
             "--force-window=yes",
