@@ -3,4 +3,5 @@ pub mod code;
 pub mod gui;
 pub mod host;
 pub mod mpv;
+pub mod piece;
 pub mod proto;
