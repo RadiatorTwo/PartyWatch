@@ -38,10 +38,12 @@ const REDIAL: [Duration; 3] = [
 /// `play` until mpv reads something: no piece is urgent.
 const NO_PLAY: u32 = u32::MAX;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SwarmEvent {
     /// Sent on change. `peers` = connected other viewers.
     Progress { percent: u8, peers: usize },
+    /// Writing to the cache failed; the swarm has stopped. A user message.
+    Failed(String),
 }
 
 /// A running swarm. Dropping it stops all its tasks.
@@ -92,6 +94,7 @@ impl Swarm {
             events,
             last: None,
             salt,
+            failed: false,
         };
         let mut tasks = JoinSet::new();
         tasks.spawn(actor.run(rx, stop_rx));
@@ -158,6 +161,8 @@ enum Outcome {
     Stored(bool),
     Refused(PieceStatus),
     Failed,
+    /// The cache could not be written: no use asking for more pieces.
+    WriteFailed(String),
 }
 
 struct Peer {
@@ -203,6 +208,8 @@ struct Actor {
     events: UnboundedSender<SwarmEvent>,
     last: Option<SwarmEvent>,
     salt: u64,
+    /// Set by a cache write error; ends the actor.
+    failed: bool,
 }
 
 enum Wake {
@@ -241,6 +248,9 @@ impl Actor {
                 Wake::Listed(false) => listed_open = false,
                 Wake::Tick => self.expire(),
                 Wake::Other => {}
+            }
+            if self.failed {
+                break;
             }
             while self.helpers.try_join_next().is_some() {}
             for p in self.peers.values_mut() {
@@ -309,6 +319,11 @@ impl Actor {
                     }
                     Outcome::Refused(PieceStatus::Elsewhere) if req.from.is_none() => {
                         self.host_refused.insert(req.index, Instant::now());
+                    }
+                    Outcome::WriteFailed(e) => {
+                        warn!("piece {}: {e}", req.index);
+                        self.failed = true;
+                        let _ = self.events.send(SwarmEvent::Failed(e));
                     }
                     _ => {}
                 }
@@ -550,14 +565,10 @@ impl Actor {
                         .await
                     {
                         Ok(Ok(new)) => Outcome::Stored(new),
-                        Ok(Err(e)) => {
-                            warn!("piece {index}: {e:#}");
-                            Outcome::Failed
-                        }
-                        Err(e) => {
-                            warn!("piece {index}: {e}");
-                            Outcome::Failed
-                        }
+                        Ok(Err(e)) => Outcome::WriteFailed(format!("{e:#}")),
+                        Err(e) => Outcome::WriteFailed(format!(
+                            "Schreiben in die Temp-Datei fehlgeschlagen: {e}"
+                        )),
                     }
                 }
                 Ok(Err(status)) => Outcome::Refused(status),
@@ -575,8 +586,8 @@ impl Actor {
             percent: self.cache.bitmap().percent(),
             peers: self.peers.len(),
         };
-        if self.last != Some(event) {
-            self.last = Some(event);
+        if self.last.as_ref() != Some(&event) {
+            self.last = Some(event.clone());
             let _ = self.events.send(event);
         }
     }

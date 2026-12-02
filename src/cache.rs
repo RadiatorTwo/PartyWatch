@@ -40,6 +40,11 @@ pub fn create(size: u64) -> Result<Arc<Cache>> {
 pub fn create_in(dir: &Path, size: u64) -> Result<Arc<Cache>> {
     let open = || -> std::io::Result<(PathBuf, File)> {
         std::fs::create_dir_all(dir)?;
+        // A sparse file reserves nothing, so `set_len` alone never reports a full disk.
+        #[cfg(windows)]
+        if free_space(dir)? < size {
+            return Err(ErrorKind::StorageFull.into());
+        }
         let path = dir.join(format!("{}.part", random_name()));
         let file = File::options()
             .read(true)
@@ -47,7 +52,10 @@ pub fn create_in(dir: &Path, size: u64) -> Result<Arc<Cache>> {
             .create_new(true)
             .open(&path)?;
         #[cfg(windows)]
-        set_sparse(&file)?;
+        if let Err(e) = set_sparse(&file) {
+            // FAT32 or exFAT: a normal file works too, it only takes the space up front.
+            tracing::warn!("temp file cannot be sparse, using a normal file: {e}");
+        }
         if let Err(e) = file.set_len(size) {
             drop(file);
             let _ = std::fs::remove_file(&path);
@@ -72,6 +80,28 @@ pub fn create_in(dir: &Path, size: u64) -> Result<Arc<Cache>> {
         have: Mutex::new(Bitmap::empty(piece_count(size))),
         notify: Notify::new(),
     }))
+}
+
+#[cfg(windows)]
+fn free_space(dir: &Path) -> std::io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: `wide` is NUL-terminated and outlives the call; unused outputs may be null.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(free)
 }
 
 #[cfg(windows)]
@@ -255,6 +285,19 @@ mod tests {
         assert!(path.exists());
         drop(cache);
         assert!(!path.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn larger_than_free_space_is_refused() {
+        // 10 TB: more than any test disk holds, less than NTFS allows for one file.
+        let err = create_in(&test_dir(), 10_000_000_000_000)
+            .err()
+            .expect("cache was created");
+        assert!(
+            err.to_string().starts_with("Nicht genug Speicherplatz"),
+            "{err:#}"
+        );
     }
 
     #[cfg(windows)]

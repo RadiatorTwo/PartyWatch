@@ -103,12 +103,6 @@ pub async fn run(
         peers,
         swarm_tx,
     ))));
-    let ev = events.clone();
-    tasks.spawn(async move {
-        while let Some(SwarmEvent::Progress { percent, peers }) = swarm_events.recv().await {
-            let _ = ev.send(ClientEvent::Progress { percent, peers });
-        }
-    });
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/media", listener.local_addr()?);
@@ -142,9 +136,20 @@ pub async fn run(
     let mut speed = 1.0;
     let mut first = true;
     let mut stop = std::pin::pin!(stop);
+    let mut failed = None;
     while player.is_alive() {
         let msg = tokio::select! {
             _ = &mut stop => break,
+            Some(ev) = swarm_events.recv() => match ev {
+                SwarmEvent::Progress { percent, peers } => {
+                    let _ = events.send(ClientEvent::Progress { percent, peers });
+                    continue;
+                }
+                SwarmEvent::Failed(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            },
             msg = states.recv() => msg,
         };
         let Some(host) = msg else {
@@ -190,7 +195,10 @@ pub async fn run(
     // The temp file goes once the last stream of mpv's connections has ended.
     drop(cache);
     ep.close().await;
-    Ok(())
+    match failed {
+        Some(e) => Err(anyhow::anyhow!(e)),
+        None => Ok(()),
+    }
 }
 
 #[derive(Debug, PartialEq)]
