@@ -4,7 +4,7 @@
 
 use crate::cache::Cache;
 use crate::piece::{Bitmap, piece_count, piece_span};
-use crate::planner::{self, MAX_PER_SOURCE, PeerView, Src, View};
+use crate::planner::{self, CRITICAL, MAX_PER_SOURCE, PeerView, Src, View};
 use crate::proto::{self, ALPN, Have, Need, Open, PieceStatus};
 use crate::serve::{self, Server, Store};
 use anyhow::{Result, anyhow};
@@ -37,6 +37,8 @@ const REDIAL: [Duration; 3] = [
 ];
 /// `play` until mpv reads something: no piece is urgent.
 const NO_PLAY: u32 = u32::MAX;
+/// Weight of a new measurement in a peer's seconds per piece.
+const SECS_WEIGHT: f64 = 0.3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SwarmEvent {
@@ -50,6 +52,7 @@ pub enum SwarmEvent {
 pub struct Swarm {
     tasks: JoinSet<()>,
     play: watch::Sender<u32>,
+    window: watch::Sender<u32>,
     stop: oneshot::Sender<()>,
 }
 
@@ -64,6 +67,7 @@ impl Swarm {
         events: UnboundedSender<SwarmEvent>,
     ) -> Swarm {
         let (play, play_rx) = watch::channel(NO_PLAY);
+        let (window, window_rx) = watch::channel(CRITICAL);
         let (stop, stop_rx) = oneshot::channel();
         let (tx, rx) = mpsc::unbounded_channel();
         let pieces = piece_count(cache.size());
@@ -83,6 +87,7 @@ impl Swarm {
             pieces,
             listed: peers,
             play: play_rx,
+            window: window_rx,
             peers: HashMap::new(),
             dialing: HashSet::new(),
             redial: HashMap::new(),
@@ -98,7 +103,12 @@ impl Swarm {
         };
         let mut tasks = JoinSet::new();
         tasks.spawn(actor.run(rx, stop_rx));
-        Swarm { tasks, play, stop }
+        Swarm {
+            tasks,
+            play,
+            window,
+            stop,
+        }
     }
 
     /// The piece mpv reads now; pieces from here on become urgent.
@@ -106,11 +116,17 @@ impl Swarm {
         self.play.send_replace(piece);
     }
 
+    /// How many pieces from the playing one on are urgent; see `planner::window`.
+    pub fn set_window(&self, pieces: u32) {
+        self.window.send_replace(pieces);
+    }
+
     /// Stops all tasks and closes the connections to other viewers.
     pub async fn close(self) {
         let Swarm {
             mut tasks,
             play: _play,
+            window: _window,
             stop,
         } = self;
         let _ = stop.send(());
@@ -170,6 +186,8 @@ struct Peer {
     conn: Connection,
     has: Bitmap,
     direct: bool,
+    /// Measured seconds per piece over its link; `None` until a piece came.
+    secs: Option<f64>,
 }
 
 struct Req {
@@ -178,6 +196,8 @@ struct Req {
     from: Option<EndpointId>,
     need: Need,
     since: Instant,
+    /// Requests open at the same source when this one started, itself included.
+    load: usize,
     /// Also asked for elsewhere: a slow playback piece at the host, or an urgent piece
     /// stuck in prefetch as playback. Each request is backed up at most once.
     fallback: bool,
@@ -194,6 +214,7 @@ struct Actor {
     pieces: u32,
     listed: watch::Receiver<Vec<EndpointAddr>>,
     play: watch::Receiver<u32>,
+    window: watch::Receiver<u32>,
     peers: HashMap<EndpointId, Peer>,
     dialing: HashSet<EndpointId>,
     /// Lost peers we dial: when to try again and how many tries so far.
@@ -313,6 +334,13 @@ impl Actor {
                 let Some(req) = self.requests.remove(&key) else {
                     return;
                 };
+                if let (Outcome::Stored(_), Some(id)) = (&outcome, req.from)
+                    && let Some(p) = self.peers.get_mut(&id)
+                {
+                    // Pieces sharing the link take turns: time per piece of the link.
+                    let secs = req.since.elapsed().as_secs_f64() / req.load as f64;
+                    p.secs = Some(p.secs.map_or(secs, |old| old + SECS_WEIGHT * (secs - old)));
+                }
                 match outcome {
                     Outcome::Stored(true) => {
                         let _ = self.haves.send(req.index);
@@ -356,6 +384,7 @@ impl Actor {
             conn,
             has: Bitmap::empty(self.pieces),
             direct: false,
+            secs: None,
         };
         if let Some(old) = self.peers.insert(id, peer) {
             old.conn.close(0u32.into(), b"replaced");
@@ -444,8 +473,8 @@ impl Actor {
         });
     }
 
-    /// Lets refused pieces be asked for again, sends slow playback pieces to the host too
-    /// and dials lost peers whose wait is over.
+    /// Lets refused pieces be asked for again, sends slow playback pieces right ahead of
+    /// mpv to the host too and dials lost peers whose wait is over.
     fn expire(&mut self) {
         let now = Instant::now();
         let due: Vec<EndpointAddr> = self
@@ -460,12 +489,14 @@ impl Actor {
         }
         self.host_refused
             .retain(|_, at| at.elapsed() < REFUSED_RETRY);
+        let play = *self.play.borrow();
         let slow: Vec<u32> = self
             .requests
             .values_mut()
             .filter(|r| {
                 r.from.is_some()
                     && r.need == Need::Playback
+                    && planner::in_critical(play, r.index)
                     && !r.fallback
                     && r.since.elapsed() > URGENT_FALLBACK
             })
@@ -486,6 +517,7 @@ impl Actor {
     fn plan(&mut self) {
         let mine = self.cache.bitmap();
         let play = *self.play.borrow();
+        let window = *self.window.borrow();
         let ids: Vec<EndpointId> = self.peers.keys().copied().collect();
         loop {
             let next = {
@@ -500,6 +532,7 @@ impl Actor {
                             has: &p.has,
                             direct: p.direct,
                             open: open(Some(*id)),
+                            secs: p.secs,
                         }
                     })
                     .collect();
@@ -508,6 +541,7 @@ impl Actor {
                     in_flight: &in_flight,
                     host_refused: &host_refused,
                     play,
+                    window,
                     host_open: if self.host_up {
                         open(None)
                     } else {
@@ -546,6 +580,7 @@ impl Actor {
             Some(id) => self.peers[&id].conn.clone(),
         };
         let key = self.key();
+        let load = 1 + self.requests.values().filter(|r| r.from == from).count();
         self.requests.insert(
             key,
             Req {
@@ -553,6 +588,7 @@ impl Actor {
                 from,
                 need,
                 since: Instant::now(),
+                load,
                 fallback: false,
             },
         );

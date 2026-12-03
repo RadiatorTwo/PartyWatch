@@ -2,6 +2,7 @@ use crate::cache::{self, Cache};
 use crate::code::JoinTarget;
 use crate::mpv::{Launch, Mpv};
 use crate::piece::{piece_at, piece_span};
+use crate::planner;
 use crate::proto::{self, Ctl, Info, Link, Open, State};
 use crate::swarm::{Swarm, SwarmEvent};
 use anyhow::{Context, Result, bail};
@@ -129,6 +130,7 @@ pub async fn run(
             // near the real playback position while still absorbing network jitter.
             "--cache=yes",
             "--cache-secs=15",
+            "--hwdec=auto-safe",
             "--pause",
             "--keep-open=yes",
             "--force-window=yes",
@@ -141,6 +143,7 @@ pub async fn run(
     let mut first = true;
     let mut stop = std::pin::pin!(stop);
     let mut failed = None;
+    let mut windowed = false;
     while player.is_alive() {
         let msg = tokio::select! {
             _ = &mut stop => break,
@@ -160,6 +163,15 @@ pub async fn run(
             let _ = events.send(ClientEvent::HostEnded);
             break;
         };
+        // mpv knows the duration once the file is open; the urgent window follows the bitrate.
+        if !windowed && let Ok(duration) = player.get_f64("duration").await {
+            windowed = true;
+            let pieces = planner::window(info.size, duration);
+            tracing::info!("urgent window: {pieces} pieces for {duration:.0} s");
+            if let Some(swarm) = &*swarm.lock().unwrap() {
+                swarm.set_window(pieces);
+            }
+        }
         // Skip corrections while mpv is still loading or catching up after a seek.
         let busy = player.get_bool("seeking").await.unwrap_or(true)
             || player.get_bool("paused-for-cache").await.unwrap_or(false);

@@ -66,7 +66,13 @@ pub async fn run(
     let ep = proto::bind(relay, Some(code.secret_key())).await?;
     let player = Mpv::spawn(
         mpv,
-        &[path, "--pause", "--keep-open=yes", "--force-window=yes"],
+        &[
+            path,
+            "--hwdec=auto-safe",
+            "--pause",
+            "--keep-open=yes",
+            "--force-window=yes",
+        ],
     )
     .await?;
 
