@@ -28,13 +28,15 @@ async fn room(tag: &str) -> (PathBuf, Vec<u8>, Endpoint, Room, watch::Sender<Sta
     let (state_tx, state) = watch::channel(State {
         pos: 0.0,
         paused: true,
+        viewer_pause: true,
     });
     let (events, _) = mpsc::unbounded_channel();
     let info = Info {
         name: "film.bin".into(),
         size: SIZE,
     };
-    let room = Room::open(host.clone(), path, info, state, events);
+    let (requests, _) = mpsc::unbounded_channel();
+    let room = Room::open(host.clone(), path, info, state, events, requests);
     (dir, data, host, room, state_tx)
 }
 

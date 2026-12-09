@@ -28,7 +28,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Play a file and let others join.
-    Host { file: PathBuf },
+    Host {
+        file: PathBuf,
+        /// Do not let viewers pause and resume for everyone.
+        #[arg(long)]
+        no_viewer_pause: bool,
+    },
     /// Join a host with its room code (or the full ticket).
     Join { code: String },
 }
@@ -48,7 +53,10 @@ async fn main() -> anyhow::Result<()> {
         extra: cli.mpv_args,
     };
     match cli.cmd {
-        Cmd::Host { file } => {
+        Cmd::Host {
+            file,
+            no_viewer_pause,
+        } => {
             let (tx, mut rx) = mpsc::unbounded_channel();
             tokio::spawn(async move {
                 let mut shown = HashMap::new();
@@ -56,7 +64,8 @@ async fn main() -> anyhow::Result<()> {
                     print_host(ev, &mut shown);
                 }
             });
-            host::run(file, relay, &mpv, tx, ctrl_c()).await
+            let (_allow, allowed) = tokio::sync::watch::channel(!no_viewer_pause);
+            host::run(file, relay, &mpv, allowed, tx, ctrl_c()).await
         }
         Cmd::Join { code } => {
             let target = JoinTarget::parse(&code)?;
@@ -80,6 +89,10 @@ async fn main() -> anyhow::Result<()> {
                                 info!("preloaded {percent} %, {peers} other viewers");
                             }
                         }
+                        ClientEvent::PauseAllowed(true) => {
+                            info!("pausing in mpv pauses for everyone")
+                        }
+                        ClientEvent::PauseAllowed(false) => info!("host forbids pausing"),
                         ClientEvent::HostEnded => info!("host ended the session"),
                     }
                 }
@@ -123,6 +136,9 @@ Ticket: {ticket}
         HostEvent::ViewerLeft { id } => {
             shown.remove(&id);
             info!("{id} left");
+        }
+        HostEvent::ViewerPaused { id, paused } => {
+            info!("{id} {}", if paused { "paused" } else { "resumed" });
         }
     }
 }

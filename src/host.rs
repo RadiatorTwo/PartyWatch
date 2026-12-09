@@ -2,10 +2,10 @@ use crate::code::RoomCode;
 use crate::ledger::Ledger;
 use crate::mpv::{Launch, Mpv};
 use crate::piece::{Bitmap, piece_count, piece_span};
-use crate::proto::{self, Ctl, Have, Info, Link, Need, Open, PieceStatus, State};
+use crate::proto::{self, Ctl, Have, Info, Link, Need, Open, PieceStatus, Request, State};
 use crate::serve::{self, Server, Store};
 use anyhow::{Context, Result};
-use iroh::endpoint::{Connection, SendStream};
+use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use iroh_tickets::endpoint::EndpointTicket;
 use std::io::{Read, Seek};
@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc::UnboundedSender, watch};
+use tokio::sync::{broadcast, mpsc::UnboundedSender, mpsc::unbounded_channel, watch};
 use tokio::task::JoinSet;
 use tracing::warn;
 
@@ -41,15 +41,22 @@ pub enum HostEvent {
     ViewerLeft {
         id: String,
     },
+    /// A viewer paused (`true`) or resumed for everyone.
+    ViewerPaused {
+        id: String,
+        paused: bool,
+    },
 }
 
 /// Hosts `file` until mpv is closed or `stop` completes, then closes the connections
-/// cleanly so viewers notice at once. Dropping the future also ends everything, mpv
+/// cleanly so viewers notice at once. `viewer_pause` says whether viewers may pause and
+/// resume; the host's own mpv always has the last word. Dropping the future also ends everything, mpv
 /// included, but viewers then only notice after the QUIC idle timeout.
 pub async fn run(
     file: PathBuf,
     relay: bool,
     mpv: &Launch,
+    viewer_pause: watch::Receiver<bool>,
     events: UnboundedSender<HostEvent>,
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
@@ -79,10 +86,19 @@ pub async fn run(
     let (tx, rx) = watch::channel(State {
         pos: 0.0,
         paused: true,
+        viewer_pause: *viewer_pause.borrow(),
     });
     let mut tasks = JoinSet::new();
     tasks.spawn(announce(ep.clone(), relay, code, events.clone()));
-    let room = Room::open(ep.clone(), file.clone(), info, rx, events);
+    let (requests_tx, mut requests) = unbounded_channel();
+    let room = Room::open(
+        ep.clone(),
+        file.clone(),
+        info,
+        rx,
+        events.clone(),
+        requests_tx,
+    );
 
     let mut tick = tokio::time::interval(POLL);
     let mut stop = std::pin::pin!(stop);
@@ -90,6 +106,16 @@ pub async fn run(
         tokio::select! {
             _ = &mut stop => break,
             _ = tick.tick() => {}
+            Some((id, Request::Pause(paused))) = requests.recv() => {
+                if *viewer_pause.borrow()
+                    && player.set("pause", serde_json::json!(paused)).await.is_ok()
+                {
+                    let what = if paused { "pausiert" } else { "fortgesetzt" };
+                    let text = format!("{id} hat {what}");
+                    let _ = player.command(serde_json::json!(["show-text", text])).await;
+                    let _ = events.send(HostEvent::ViewerPaused { id, paused });
+                }
+            }
         }
         let (Ok(pos), Ok(paused)) = (
             player.get_f64("time-pos").await,
@@ -97,7 +123,12 @@ pub async fn run(
         ) else {
             continue;
         };
-        tx.send_replace(State { pos, paused });
+        let viewer_pause = *viewer_pause.borrow();
+        tx.send_replace(State {
+            pos,
+            paused,
+            viewer_pause,
+        });
     }
     room.close().await;
     tasks.shutdown().await;
@@ -127,6 +158,7 @@ impl Room {
         info: Info,
         state: watch::Receiver<State>,
         events: UnboundedSender<HostEvent>,
+        requests: UnboundedSender<(String, Request)>,
     ) -> Room {
         let ledger = Arc::new(Mutex::new(Ledger::new(piece_count(info.size))));
         let bytes_sent = Arc::new(AtomicU64::new(0));
@@ -140,6 +172,7 @@ impl Room {
             info,
             state,
             events,
+            requests,
             ledger,
             peers: watch::Sender::new(Vec::new()),
             server: Arc::new(Server::new(Arc::new(store), PREFETCH_SLOTS)),
@@ -166,6 +199,8 @@ struct Shared {
     info: Info,
     state: watch::Receiver<State>,
     events: UnboundedSender<HostEvent>,
+    /// Viewer requests from the control streams, tagged with the viewer's short id.
+    requests: UnboundedSender<(String, Request)>,
     ledger: Arc<Mutex<Ledger>>,
     /// Connected viewers, in join order.
     peers: watch::Sender<Vec<(EndpointId, EndpointAddr)>>,
@@ -238,11 +273,11 @@ async fn viewer(conn: Connection, shared: Arc<Shared>) {
         }
     };
     let (c, s) = (conn.clone(), shared.clone());
-    let on_other = move |open, mut send: SendStream, _recv| {
+    let on_other = move |open, mut send: SendStream, mut recv: RecvStream| {
         let (conn, shared) = (c.clone(), s.clone());
         async move {
             match open {
-                Open::Control { addr } => control(&conn, &mut send, &shared, addr).await,
+                Open::Control { addr } => control(&conn, &mut send, &mut recv, &shared, addr).await,
                 _ => Err(anyhow::anyhow!("unsupported request")),
             }
         }
@@ -271,10 +306,12 @@ async fn report_link(conn: &Connection, id: &str, shared: &Shared) {
 
 /// Registers the viewer, then sends `Info`, `Ctl::State` on every state change and
 /// `Ctl::Peers` (everyone but this viewer) on every change of the viewer list.
-/// Alongside, a `Have` stream tells the viewer the host has every piece.
+/// Alongside, a `Have` stream tells the viewer the host has every piece, and the
+/// viewer's `Request`s go on to the host loop.
 async fn control(
     conn: &Connection,
     send: &mut SendStream,
+    recv: &mut RecvStream,
     shared: &Shared,
     addr: EndpointAddr,
 ) -> Result<()> {
@@ -291,10 +328,20 @@ async fn control(
         p.push((id, addr));
     });
     let full = Bitmap::full(piece_count(shared.info.size));
+    let short = id.fmt_short().to_string();
     tokio::try_join!(
         send_ctl(send, id, shared),
-        serve::send_haves(conn, full, shared.haves.subscribe())
+        serve::send_haves(conn, full, shared.haves.subscribe()),
+        read_requests(recv, short, shared)
     )?;
+    Ok(())
+}
+
+/// Passes the viewer's requests on until it stops sending; never fails.
+async fn read_requests(recv: &mut RecvStream, id: String, shared: &Shared) -> Result<()> {
+    while let Ok(req) = proto::read_msg::<Request>(recv).await {
+        let _ = shared.requests.send((id.clone(), req));
+    }
     Ok(())
 }
 

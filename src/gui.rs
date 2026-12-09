@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 /// How long closing the window waits for sessions to say goodbye to their peers.
@@ -55,12 +55,17 @@ enum View {
         ready: Option<Ready>,
         /// Link and progress in percent per viewer.
         viewers: BTreeMap<String, (Option<Link>, u8)>,
+        /// Whether viewers may pause; the running host follows changes.
+        viewer_pause: watch::Sender<bool>,
+        /// Last pause or resume by a viewer, as shown.
+        last_pause: Option<String>,
     },
     Joined {
         name: Option<String>,
         link: Option<Link>,
         /// Percent in the cache and connected other viewers.
         progress: Option<(u8, usize)>,
+        pause_allowed: Option<bool>,
         host_ended: bool,
     },
 }
@@ -149,8 +154,9 @@ impl App {
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let launch = Self::launch();
+        let (viewer_pause, allowed) = watch::channel(true);
         self.start(ctx, Msg::Host, |tx, stop| async move {
-            host::run(file, true, &launch, tx, async {
+            host::run(file, true, &launch, allowed, tx, async {
                 let _ = stop.await;
             })
             .await
@@ -159,6 +165,8 @@ impl App {
             name,
             ready: None,
             viewers: BTreeMap::new(),
+            viewer_pause,
+            last_pause: None,
         };
     }
 
@@ -178,6 +186,7 @@ impl App {
             name: None,
             link: None,
             progress: None,
+            pause_allowed: None,
             host_ended: false,
         };
     }
@@ -198,7 +207,15 @@ impl App {
                     self.error = err;
                 }
             }
-            (Msg::Host(ev), View::Hosting { ready, viewers, .. }) => match ev {
+            (
+                Msg::Host(ev),
+                View::Hosting {
+                    ready,
+                    viewers,
+                    last_pause,
+                    ..
+                },
+            ) => match ev {
                 HostEvent::Ready {
                     code,
                     ticket,
@@ -216,6 +233,10 @@ impl App {
                 HostEvent::ViewerLeft { id } => {
                     viewers.remove(&id);
                 }
+                HostEvent::ViewerPaused { id, paused } => {
+                    let what = if paused { "pausiert" } else { "fortgesetzt" };
+                    *last_pause = Some(format!("{id} hat {what}"));
+                }
             },
             (
                 Msg::Client(ev),
@@ -223,12 +244,14 @@ impl App {
                     name,
                     link,
                     progress,
+                    pause_allowed,
                     host_ended,
                 },
             ) => match ev {
                 ClientEvent::Connected { name: n } => *name = Some(n),
                 ClientEvent::Link(l) => *link = l,
                 ClientEvent::Progress { percent, peers } => *progress = Some((percent, peers)),
+                ClientEvent::PauseAllowed(a) => *pause_allowed = Some(a),
                 ClientEvent::HostEnded => *host_ended = true,
             },
             _ => {}
@@ -298,6 +321,8 @@ impl eframe::App for App {
                 name,
                 ready,
                 viewers,
+                viewer_pause,
+                last_pause,
             } => {
                 ui.label(format!("Du teilst: {name}"));
                 ui.add_space(8.0);
@@ -336,6 +361,17 @@ impl eframe::App for App {
                     ui.label(format!("{id}: {link} · {progress} %"));
                 }
                 ui.add_space(8.0);
+                let mut allow = *viewer_pause.borrow();
+                if ui
+                    .checkbox(&mut allow, "Zuschauer dürfen pausieren")
+                    .changed()
+                {
+                    viewer_pause.send_replace(allow);
+                }
+                if let Some(last) = last_pause {
+                    ui.weak(last);
+                }
+                ui.add_space(8.0);
                 if ui.button("Beenden").clicked() {
                     self.stop();
                 }
@@ -344,6 +380,7 @@ impl eframe::App for App {
                 name,
                 link,
                 progress,
+                pause_allowed,
                 host_ended,
             } => {
                 let status = match (host_ended, name, link) {
@@ -359,6 +396,11 @@ impl eframe::App for App {
                 if let Some((p, n)) = progress {
                     ui.label(format!("Vorgeladen: {p} % · {n} Mit-Zuschauer"));
                 }
+                match pause_allowed {
+                    Some(true) => ui.label("Pausieren im mpv-Fenster gilt für alle"),
+                    Some(false) => ui.weak("Host hat Pausieren gesperrt"),
+                    None => ui.label(""),
+                };
                 ui.add_space(8.0);
                 let label = if *host_ended { "Zurück" } else { "Verlassen" };
                 if ui.button(label).clicked() {

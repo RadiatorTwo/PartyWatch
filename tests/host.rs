@@ -1,7 +1,7 @@
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use partywatch::host::{HostEvent, Room};
 use partywatch::piece::{Bitmap, PIECE_SIZE};
-use partywatch::proto::{self, ALPN, Ctl, Info, Need, Open, PieceStatus, State};
+use partywatch::proto::{self, ALPN, Ctl, Info, Need, Open, PieceStatus, Request, State};
 use partywatch::serve;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -32,6 +32,7 @@ async fn room(
     Room,
     mpsc::UnboundedReceiver<HostEvent>,
     watch::Sender<State>,
+    mpsc::UnboundedReceiver<(String, Request)>,
 ) {
     let dir = std::env::temp_dir().join(format!("pw-host-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -46,19 +47,21 @@ async fn room(
     let (state_tx, state) = watch::channel(State {
         pos: 0.0,
         paused: true,
+        viewer_pause: true,
     });
     let (events, events_rx) = mpsc::unbounded_channel();
     let info = Info {
         name: "film.bin".into(),
         size: 3 * PIECE_SIZE,
     };
-    let room = Room::open(host.clone(), path, info, state, events);
-    (dir, data, host, room, events_rx, state_tx)
+    let (requests, requests_rx) = mpsc::unbounded_channel();
+    let room = Room::open(host.clone(), path, info, state, events, requests);
+    (dir, data, host, room, events_rx, state_tx, requests_rx)
 }
 
 #[tokio::test]
 async fn spoofed_address_is_rejected() {
-    let (dir, _, host, room, _events, _state) = room("spoof").await;
+    let (dir, _, host, room, _events, _state, _req) = room("spoof").await;
 
     let ep = proto::bind(false, None).await.unwrap();
     let conn = ep.connect(host.addr(), ALPN).await.unwrap();
@@ -81,7 +84,7 @@ async fn spoofed_address_is_rejected() {
 
 #[tokio::test]
 async fn joined_viewer_gets_later_changes() {
-    let (dir, _, host, room, _events, state) = room("changes").await;
+    let (dir, _, host, room, _events, state, _req) = room("changes").await;
     let (_a_ep, _a, (_a_send, mut a_ctl)) = viewer(host.addr()).await;
     let mut next = async || {
         tokio::time::timeout(Duration::from_secs(5), proto::read_msg::<Ctl>(&mut a_ctl))
@@ -97,6 +100,7 @@ async fn joined_viewer_gets_later_changes() {
     let moved = State {
         pos: 5.0,
         paused: false,
+        viewer_pause: true,
     };
     state.send_replace(moved);
     assert!(matches!(next().await, Ctl::State(s) if s == moved));
@@ -107,7 +111,7 @@ async fn joined_viewer_gets_later_changes() {
 
 #[tokio::test]
 async fn prefetch_piece_served_once() {
-    let (dir, data, host, room, mut events_rx, _state) = room("prefetch").await;
+    let (dir, data, host, room, mut events_rx, _state, _req) = room("prefetch").await;
 
     let (a_ep, a, _a_ctl) = viewer(host.addr()).await;
     let (_b_ep, b, (_b_send, mut b_ctl)) = viewer(host.addr()).await;
@@ -161,6 +165,26 @@ async fn prefetch_piece_served_once() {
     })
     .await
     .expect("progress not reported");
+
+    room.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn viewer_request_reaches_host() {
+    let (dir, _, host, room, _events, _state, mut requests) = room("request").await;
+    let (a_ep, _a, (mut a_send, _a_ctl)) = viewer(host.addr()).await;
+    proto::write_msg(&mut a_send, &Request::Pause(true))
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .expect("no request in time")
+        .unwrap();
+    assert_eq!(
+        got,
+        (a_ep.id().fmt_short().to_string(), Request::Pause(true))
+    );
 
     room.close().await;
     let _ = std::fs::remove_dir_all(&dir);

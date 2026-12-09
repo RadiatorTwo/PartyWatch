@@ -13,7 +13,7 @@ Das mitgelieferte mpv ist ein unveränderter Build von [shinchiro/mpv-winbuild-c
 
 ## Benutzung
 
-**Film teilen:** "Film teilen…" klicken, Datei wählen. Es erscheint ein Code wie `K7QM-2XPA`. Den Code an die Freunde schicken oder vorlesen. Starten, pausieren und springen nur im mpv-Fenster des Hosts – alle anderen folgen.
+**Film teilen:** "Film teilen…" klicken, Datei wählen. Es erscheint ein Code wie `K7QM-2XPA`. Den Code an die Freunde schicken oder vorlesen. Starten und springen nur im mpv-Fenster des Hosts – alle anderen folgen. Zuschauer dürfen im eigenen mpv-Fenster für alle pausieren und fortsetzen; der Host kann das mit "Zuschauer dürfen pausieren" sperren (CLI: `--no-viewer-pause`) und hat mit seinem mpv-Fenster immer das letzte Wort.
 
 **Beitreten:** Code eintippen (Groß-/Kleinschreibung und Bindestrich egal), "Beitreten" klicken.
 
@@ -33,6 +33,7 @@ Optionen:
 - `--mpv <pfad>`: mpv-Programm
 - `--mpv-arg=<option>`: zusätzliche mpv-Option, mehrfach nutzbar, z. B. `--mpv-arg=--fs`
 - `--no-relay`: nur direkte Verbindungen, nur mit Ticket
+- `host --no-viewer-pause`: Zuschauer dürfen nicht pausieren
 - `RUST_LOG=partywatch=debug`: zeigt die Abweichung zum Host
 
 Strg+C beendet sauber.

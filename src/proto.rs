@@ -1,5 +1,6 @@
 //! Wire protocol. Every bi stream starts with one `Open` frame from the client.
-//! Control stream: host answers `Info`, then sends `Ctl` messages until the end.
+//! Control stream: host answers `Info`, then sends `Ctl` messages until the end; the
+//! viewer may send `Request` messages on it.
 //! Piece stream: answer is a `PieceStatus`, then the piece bytes if `Ok`.
 
 use crate::piece::Bitmap;
@@ -11,7 +12,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt;
 use std::time::Duration;
 
-pub const ALPN: &[u8] = b"partywatch/2";
+pub const ALPN: &[u8] = b"partywatch/3";
 const MAX_MSG: usize = 64 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -42,6 +43,13 @@ pub enum Ctl {
     Peers(Vec<EndpointAddr>),
 }
 
+/// Viewer to host on the control stream.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Request {
+    /// Pause (`true`) or resume for everyone. The host ignores it unless it allows it.
+    Pause(bool),
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Have {
     All(Bitmap),
@@ -66,6 +74,8 @@ pub struct State {
     /// Playback position in seconds.
     pub pos: f64,
     pub paused: bool,
+    /// Whether the host lets viewers pause and resume.
+    pub viewer_pause: bool,
 }
 
 /// Binds an endpoint. With `relay`, the n0 preset publishes our relay URL to n0 DNS,

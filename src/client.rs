@@ -3,7 +3,7 @@ use crate::code::JoinTarget;
 use crate::mpv::{Launch, Mpv};
 use crate::piece::{piece_at, piece_span};
 use crate::planner;
-use crate::proto::{self, Ctl, Info, Link, Open, State};
+use crate::proto::{self, Ctl, Info, Link, Open, Request, State};
 use crate::swarm::{Swarm, SwarmEvent};
 use anyhow::{Context, Result, bail};
 use axum::body::{Body, Bytes};
@@ -13,7 +13,7 @@ use axum::response::Response;
 use iroh::EndpointAddr;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -27,6 +27,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long to wait for the relay before telling the host our address.
 const ONLINE_BUDGET: Duration = Duration::from_secs(5);
 const LINK_EVERY: Duration = Duration::from_secs(1);
+/// How long our pause request may wait for the host's state to show it.
+const PAUSE_WAIT: Duration = Duration::from_secs(3);
 const UNREACHABLE: &str = "Host nicht erreichbar. Code prüfen, läuft der Host noch?";
 
 #[derive(Debug, Clone)]
@@ -42,6 +44,8 @@ pub enum ClientEvent {
         percent: u8,
         peers: usize,
     },
+    /// Whether the host lets viewers pause; sent on every change.
+    PauseAllowed(bool),
     HostEnded,
 }
 
@@ -79,11 +83,20 @@ pub async fn run(
     });
 
     let mut tasks = JoinSet::new();
-    // Reads the control stream; `send` is kept so the host does not see it finish.
+    // Writes our requests; holding `send` also keeps the host from seeing it finish.
+    let (requests, mut requests_rx) = unbounded_channel::<Request>();
+    tasks.spawn(async move {
+        while let Some(req) = requests_rx.recv().await {
+            if proto::write_msg(&mut send, &req).await.is_err() {
+                break;
+            }
+        }
+        std::future::pending::<()>().await
+    });
+    // Reads the control stream.
     let (state_tx, mut states) = unbounded_channel();
     let (peers_tx, peers) = watch::channel(Vec::new());
     tasks.spawn(async move {
-        let _send = send;
         while let Ok(msg) = proto::read_msg::<Ctl>(&mut ctl).await {
             match msg {
                 Ctl::State(state) => {
@@ -144,6 +157,9 @@ pub async fn run(
     let mut stop = std::pin::pin!(stop);
     let mut failed = None;
     let mut windowed = false;
+    // mpv starts paused.
+    let mut pause = PauseSync::new(true);
+    let mut allowed = None;
     while player.is_alive() {
         let msg = tokio::select! {
             _ = &mut stop => break,
@@ -181,8 +197,22 @@ pub async fn run(
         ) else {
             continue;
         };
-        if paused != host.paused {
-            player.set("pause", json!(host.paused)).await?;
+        if allowed != Some(host.viewer_pause) {
+            allowed = Some(host.viewer_pause);
+            let _ = events.send(ClientEvent::PauseAllowed(host.viewer_pause));
+        }
+        match pause.step(host, paused, Instant::now()) {
+            PauseAction::Keep => {}
+            PauseAction::Ask(p) => {
+                let _ = requests.send(Request::Pause(p));
+            }
+            PauseAction::Follow => player.set("pause", json!(host.paused)).await?,
+            PauseAction::Deny => {
+                player.set("pause", json!(host.paused)).await?;
+                let _ = player
+                    .command(json!(["show-text", "Host hat Pausieren gesperrt"]))
+                    .await;
+            }
         }
         if busy {
             continue;
@@ -214,6 +244,60 @@ pub async fn run(
     match failed {
         Some(e) => Err(anyhow::anyhow!(e)),
         None => Ok(()),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum PauseAction {
+    Keep,
+    /// The user toggled pause in our mpv; ask the host to do the same for everyone.
+    Ask(bool),
+    /// Set mpv's pause to the host's.
+    Follow,
+    /// Like `Follow`, but the user's toggle was refused because the host forbids it.
+    Deny,
+}
+
+/// Tells the user's own pause toggles in mpv apart from the host's state.
+struct PauseSync {
+    /// mpv's pause as of the last step; a different value means the user toggled it.
+    known: bool,
+    /// Our request and when it was sent, until the host's state shows it.
+    pending: Option<(bool, Instant)>,
+}
+
+impl PauseSync {
+    fn new(paused: bool) -> Self {
+        Self {
+            known: paused,
+            pending: None,
+        }
+    }
+
+    /// `local`: mpv's pause right now.
+    fn step(&mut self, host: State, local: bool, now: Instant) -> PauseAction {
+        let mut toggled = local != self.known && local != host.paused;
+        if let Some((want, since)) = self.pending {
+            let waiting = local == want && host.paused != want;
+            if waiting && now.duration_since(since) < PAUSE_WAIT && host.viewer_pause {
+                self.known = local;
+                return PauseAction::Keep;
+            }
+            self.pending = None;
+            // Forbidden while our request waited: refused like a fresh toggle.
+            toggled |= waiting && !host.viewer_pause;
+        }
+        if toggled && host.viewer_pause {
+            self.known = local;
+            self.pending = Some((local, now));
+            return PauseAction::Ask(local);
+        }
+        self.known = host.paused;
+        match (local == host.paused, toggled) {
+            (true, _) => PauseAction::Keep,
+            (false, true) => PauseAction::Deny,
+            (false, false) => PauseAction::Follow,
+        }
     }
 }
 
@@ -341,7 +425,52 @@ mod tests {
     }
 
     fn st(pos: f64, paused: bool) -> State {
-        State { pos, paused }
+        State {
+            pos,
+            paused,
+            viewer_pause: true,
+        }
+    }
+
+    #[test]
+    fn viewer_pause_asks_host_then_follows_it() {
+        let t = Instant::now();
+        let mut p = PauseSync::new(true);
+        // Host starts playing: follow.
+        assert_eq!(p.step(st(0.0, false), true, t), PauseAction::Follow);
+        assert_eq!(p.step(st(0.5, false), false, t), PauseAction::Keep);
+        // User pauses: ask, and keep paused while the host catches up.
+        assert_eq!(p.step(st(1.0, false), true, t), PauseAction::Ask(true));
+        assert_eq!(p.step(st(1.5, false), true, t), PauseAction::Keep);
+        assert_eq!(p.step(st(1.5, true), true, t), PauseAction::Keep);
+        // Host resumes: that overrides the viewer.
+        assert_eq!(p.step(st(1.5, false), true, t), PauseAction::Follow);
+        assert_eq!(p.step(st(2.0, false), false, t), PauseAction::Keep);
+    }
+
+    #[test]
+    fn unanswered_pause_request_gives_way_to_host() {
+        let t = Instant::now();
+        let mut p = PauseSync::new(false);
+        assert_eq!(p.step(st(1.0, false), true, t), PauseAction::Ask(true));
+        let later = t + PAUSE_WAIT;
+        assert_eq!(p.step(st(4.0, false), true, later), PauseAction::Follow);
+        assert_eq!(p.step(st(4.5, false), false, later), PauseAction::Keep);
+    }
+
+    #[test]
+    fn forbidden_pause_is_undone() {
+        let t = Instant::now();
+        let mut p = PauseSync::new(false);
+        let locked = State {
+            viewer_pause: false,
+            ..st(1.0, false)
+        };
+        assert_eq!(p.step(locked, true, t), PauseAction::Deny);
+        assert_eq!(p.step(locked, false, t), PauseAction::Keep);
+        // Forbidding while a request waits undoes it too.
+        assert_eq!(p.step(st(2.0, false), true, t), PauseAction::Ask(true));
+        assert_eq!(p.step(locked, true, t), PauseAction::Deny);
     }
 
     #[test]
