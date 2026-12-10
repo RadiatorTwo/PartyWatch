@@ -13,11 +13,11 @@ Das mitgelieferte mpv ist ein unveränderter Build von [shinchiro/mpv-winbuild-c
 
 ## Benutzung
 
-**Film teilen:** "Film teilen…" klicken, Datei wählen. Es erscheint ein Code wie `K7QM-2XPA`. Den Code an die Freunde schicken oder vorlesen. Starten und springen nur im mpv-Fenster des Hosts – alle anderen folgen. Zuschauer dürfen im eigenen mpv-Fenster für alle pausieren und fortsetzen; der Host kann das mit "Zuschauer dürfen pausieren" sperren (CLI: `--no-viewer-pause`) und hat mit seinem mpv-Fenster immer das letzte Wort.
+**Film teilen:** "Film auswählen…" klicken, Datei wählen. Es erscheint ein Code wie `K7QM-2XPA`. Den Code an die Freunde schicken oder vorlesen. Starten und springen nur im mpv-Fenster des Hosts – alle anderen folgen. Zuschauer dürfen im eigenen mpv-Fenster für alle pausieren und fortsetzen; der Host kann das mit "Zuschauer dürfen pausieren" sperren (CLI: `--no-viewer-pause`) und hat mit seinem mpv-Fenster immer das letzte Wort.
 
 **Beitreten:** Code eintippen (Groß-/Kleinschreibung und Bindestrich egal), "Beitreten" klicken.
 
-Das Fenster zeigt pro Verbindung, ob sie **direkt** oder über ein **Relay** läuft, und den Ping. Falls ein Code nicht gefunden wird: Der Host kann mit "Ticket kopieren" ein langes Ticket weitergeben, das ebenfalls ins Code-Feld passt.
+Das Fenster zeigt pro Verbindung, ob sie **direkt** oder über ein **Relay** läuft, den Ping und die Übertragungsrate. Der Host sieht, was er an jeden Zuschauer sendet; ein Zuschauer sieht, was er vom Host und von den anderen Zuschauern lädt und an sie sendet. Falls ein Code nicht gefunden wird: Der Host kann mit "Ticket kopieren" ein langes Ticket weitergeben, das ebenfalls ins Code-Feld passt.
 
 ## Kommandozeile
 
