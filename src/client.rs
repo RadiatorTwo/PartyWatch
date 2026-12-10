@@ -11,6 +11,7 @@ use axum::extract::State as Ext;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::Response;
 use iroh::EndpointAddr;
+use iroh::endpoint::Connection;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,7 +27,8 @@ const SEEK_ABOVE: f64 = 3.0;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long to wait for the relay before telling the host our address.
 const ONLINE_BUDGET: Duration = Duration::from_secs(5);
-const LINK_EVERY: Duration = Duration::from_secs(1);
+/// Often enough for the window to show smooth transfer rates.
+const LINK_EVERY: Duration = Duration::from_millis(250);
 /// How long our pause request may wait for the host's state to show it.
 const PAUSE_WAIT: Duration = Duration::from_secs(3);
 const UNREACHABLE: &str = "Host nicht erreichbar. Code prüfen, läuft der Host noch?";
@@ -37,8 +39,10 @@ pub enum ClientEvent {
     Connected {
         name: String,
     },
-    /// Current connection path, about once a second.
+    /// Current path to the host and bytes exchanged with it, four times a second.
     Link(Option<Link>),
+    /// The other viewers in the host's list, with the same timing as `Link`.
+    Peers(Vec<PeerLink>),
     /// Share of the film in the local cache, and connected other viewers.
     Progress {
         percent: u8,
@@ -47,6 +51,32 @@ pub enum ClientEvent {
     /// Whether the host lets viewers pause; sent on every change.
     PauseAllowed(bool),
     HostEnded,
+}
+
+/// Another viewer of the room, as seen from here.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeerLink {
+    /// Short endpoint id.
+    pub id: String,
+    /// Place in the host's viewer list, from 1. The list leaves us out.
+    pub number: usize,
+    /// `None` while there is no connection to it.
+    pub link: Option<Link>,
+}
+
+fn peer_links(listed: &[EndpointAddr], conns: &[Connection]) -> Vec<PeerLink> {
+    listed
+        .iter()
+        .enumerate()
+        .map(|(i, addr)| PeerLink {
+            id: addr.id.fmt_short().to_string(),
+            number: i + 1,
+            link: conns
+                .iter()
+                .find(|c| c.remote_id() == addr.id)
+                .and_then(proto::link),
+        })
+        .collect()
 }
 
 /// Joins a host until mpv is closed, the host ends or `stop` completes, then closes the
@@ -110,13 +140,15 @@ pub async fn run(
     });
     // Only now: before `Info` the host answers piece requests with `Elsewhere`.
     let (swarm_tx, mut swarm_events) = unbounded_channel();
-    let swarm = Arc::new(Mutex::new(Some(Swarm::start(
+    let started = Swarm::start(
         ep.clone(),
         conn.clone(),
         cache.clone(),
-        peers,
+        peers.clone(),
         swarm_tx,
-    ))));
+    );
+    let conns = started.connections();
+    let swarm = Arc::new(Mutex::new(Some(started)));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/media", listener.local_addr()?);
@@ -130,6 +162,8 @@ pub async fn run(
     tasks.spawn(async move {
         loop {
             let _ = ev.send(ClientEvent::Link(proto::link(&c)));
+            let others = peer_links(&peers.borrow(), &conns.borrow());
+            let _ = ev.send(ClientEvent::Peers(others));
             tokio::time::sleep(LINK_EVERY).await;
         }
     });

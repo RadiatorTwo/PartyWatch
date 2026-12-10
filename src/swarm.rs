@@ -54,6 +54,7 @@ pub struct Swarm {
     play: watch::Sender<u32>,
     window: watch::Sender<u32>,
     stop: oneshot::Sender<()>,
+    conns: watch::Receiver<Vec<Connection>>,
 }
 
 impl Swarm {
@@ -69,6 +70,7 @@ impl Swarm {
         let (play, play_rx) = watch::channel(NO_PLAY);
         let (window, window_rx) = watch::channel(CRITICAL);
         let (stop, stop_rx) = oneshot::channel();
+        let (conns_tx, conns) = watch::channel(Vec::new());
         let (tx, rx) = mpsc::unbounded_channel();
         let pieces = piece_count(cache.size());
         let salt = u64::from_le_bytes(SecretKey::generate().to_bytes()[..8].try_into().unwrap());
@@ -100,6 +102,8 @@ impl Swarm {
             last: None,
             salt,
             failed: false,
+            conns: conns_tx,
+            published: Vec::new(),
         };
         let mut tasks = JoinSet::new();
         tasks.spawn(actor.run(rx, stop_rx));
@@ -108,7 +112,14 @@ impl Swarm {
             play,
             window,
             stop,
+            conns,
         }
+    }
+
+    /// Connections to other viewers, updated when one comes or goes. For statistics:
+    /// their paths and byte counters.
+    pub fn connections(&self) -> watch::Receiver<Vec<Connection>> {
+        self.conns.clone()
     }
 
     /// The piece mpv reads now; pieces from here on become urgent.
@@ -128,6 +139,7 @@ impl Swarm {
             play: _play,
             window: _window,
             stop,
+            conns: _conns,
         } = self;
         let _ = stop.send(());
         while tasks.join_next().await.is_some() {}
@@ -231,6 +243,9 @@ struct Actor {
     salt: u64,
     /// Set by a cache write error; ends the actor.
     failed: bool,
+    /// Peer connections as shown by `Swarm::connections`, and their keys.
+    conns: watch::Sender<Vec<Connection>>,
+    published: Vec<u64>,
 }
 
 enum Wake {
@@ -279,6 +294,7 @@ impl Actor {
             }
             self.plan();
             self.report();
+            self.publish();
         }
         for p in self.peers.values() {
             p.conn.close(0u32.into(), b"bye");
@@ -626,6 +642,23 @@ impl Actor {
             self.last = Some(event.clone());
             let _ = self.events.send(event);
         }
+    }
+
+    /// Updates `conns` when the set of peer connections changed.
+    fn publish(&mut self) {
+        let mut now: Vec<(u64, &Connection)> =
+            self.peers.values().map(|p| (p.key, &p.conn)).collect();
+        now.sort_by_key(|(key, _)| *key);
+        if now
+            .iter()
+            .map(|(key, _)| *key)
+            .eq(self.published.iter().copied())
+        {
+            return;
+        }
+        self.published = now.iter().map(|(key, _)| *key).collect();
+        self.conns
+            .send_replace(now.into_iter().map(|(_, c)| c.clone()).collect());
     }
 }
 

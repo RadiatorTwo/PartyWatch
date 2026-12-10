@@ -114,11 +114,14 @@ pub async fn wait_published(ep: &Endpoint, budget: Duration) -> bool {
     .is_ok()
 }
 
-/// The path a connection currently uses.
+/// The path a connection currently uses, and the UDP bytes it carried so far.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Link {
     pub relay: bool,
     pub rtt: Duration,
+    /// Bytes sent and received over the connection since it opened, all paths.
+    pub sent: u64,
+    pub received: u64,
 }
 
 impl fmt::Display for Link {
@@ -131,9 +134,12 @@ impl fmt::Display for Link {
 pub fn link(conn: &Connection) -> Option<Link> {
     let paths = conn.paths();
     let path = paths.iter().find(|p| p.is_selected())?;
+    let stats = conn.stats();
     Some(Link {
         relay: path.is_relay(),
         rtt: path.rtt(),
+        sent: stats.udp_tx.bytes,
+        received: stats.udp_rx.bytes,
     })
 }
 
@@ -198,7 +204,9 @@ mod tests {
         assert_eq!(
             Link {
                 relay: false,
-                rtt: Duration::from_millis(35)
+                rtt: Duration::from_millis(35),
+                sent: 0,
+                received: 0,
             }
             .to_string(),
             "direkt, 35 ms"
@@ -206,7 +214,9 @@ mod tests {
         assert_eq!(
             Link {
                 relay: true,
-                rtt: Duration::from_millis(120)
+                rtt: Duration::from_millis(120),
+                sent: 0,
+                received: 0,
             }
             .to_string(),
             "Relay, 120 ms"
@@ -234,6 +244,8 @@ mod tests {
         let conn = client.connect(server_addr, ALPN).await.unwrap();
         let got = fetch_piece(&conn, 0, Need::Prefetch, 100).await.unwrap();
         assert_eq!(got, Ok(vec![7; 100]));
+        let l = link(&conn).expect("a selected path");
+        assert!(l.received >= 100 && l.sent > 0, "{l:?}");
         let got = fetch_piece(&conn, 1, Need::Prefetch, 100).await.unwrap();
         assert_eq!(got, Err(PieceStatus::Elsewhere));
         assert!(fetch_piece(&conn, 0, Need::Prefetch, 99).await.is_err());

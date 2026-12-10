@@ -19,7 +19,8 @@ use tracing::warn;
 
 const POLL: Duration = Duration::from_millis(500);
 const PUBLISH_BUDGET: Duration = Duration::from_secs(15);
-const LINK_EVERY: Duration = Duration::from_secs(1);
+/// Often enough for the window to show smooth transfer rates.
+const LINK_EVERY: Duration = Duration::from_millis(250);
 /// Prefetch pieces the host sends at once; playback pieces are not limited.
 const PREFETCH_SLOTS: usize = 2;
 
@@ -31,8 +32,8 @@ pub enum HostEvent {
         ticket: String,
         published: bool,
     },
-    /// A viewer is connected; sent about once a second with the current path and
-    /// how much of the film the viewer has, in percent.
+    /// A viewer is connected; sent four times a second with the current path, the
+    /// bytes exchanged so far and how much of the film the viewer has, in percent.
     Viewer {
         id: String,
         link: Option<Link>,
