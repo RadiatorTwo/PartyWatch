@@ -351,6 +351,7 @@ impl App {
                 }
                 HostEvent::Live(s) => *live = Some(s),
                 HostEvent::ViewerLive { id, backlog, drops } => {
+                    // Before the viewer's row exists it is ignored; the next update fills it.
                     if let Some(row) = viewers.iter_mut().find(|v| v.id == id) {
                         row.live = Some((backlog, drops));
                     }

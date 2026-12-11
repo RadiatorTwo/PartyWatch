@@ -58,7 +58,7 @@ pub fn format_link(link: &Link) -> String {
     format!("{kind} · {} ms", link.rtt.as_millis())
 }
 
-/// `Software`, or `Hardware (NVENC|AMF|QSV)` after the encoder's vendor.
+/// `Software`, or `Hardware (NVENC|AMF|QSV)` after the vendor in the encoder's MFT name.
 pub fn encoder_label(s: &LiveStatus) -> String {
     if !s.hardware {
         return "Software".into();
@@ -124,6 +124,17 @@ mod tests {
         );
         assert_eq!(label(true, "Some Other Encoder"), "Hardware");
         assert_eq!(label(false, "H264 Encoder MFT"), "Software");
+    }
+
+    /// The window labels the status exactly as the live source builds it.
+    #[cfg(windows)]
+    #[test]
+    fn encoder_label_of_source_status() {
+        use crate::live::source::live_status;
+        let s = live_status(1920, 1080, "NVIDIA H.264 Encoder MFT", true, 2);
+        assert_eq!(encoder_label(&s), "Hardware (NVENC)");
+        let s = live_status(1280, 720, "H264 Encoder MFT", false, 0);
+        assert_eq!(encoder_label(&s), "Software");
     }
 
     #[test]

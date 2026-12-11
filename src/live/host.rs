@@ -376,7 +376,7 @@ mod tests {
             height: 720,
             fps: 30,
             hardware: true,
-            encoder: "Hardware (NVENC)".into(),
+            encoder: "NVIDIA H.264 Encoder MFT".into(),
             viewers: 0,
         }
     }

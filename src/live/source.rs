@@ -276,32 +276,27 @@ fn audio(s: &Shared, ready: &SyncSender<Result<()>>, pid: u32) -> Result<()> {
 }
 
 fn set_status(status: &watch::Sender<LiveStatus>, encoder: &VideoEncoder, w: u32, h: u32) {
-    let hardware = encoder.is_hardware();
-    let encoder = encoder_label(encoder.name(), hardware);
-    info!("live: {w}x{h} @ {FPS} fps, {encoder}");
-    status.send_modify(|s| {
-        *s = LiveStatus {
-            width: w,
-            height: h,
-            fps: FPS,
-            hardware,
-            encoder,
-            viewers: s.viewers,
-        }
-    });
+    let (name, hardware) = (encoder.name(), encoder.is_hardware());
+    info!("live: {w}x{h} @ {FPS} fps, {name} (hardware: {hardware})");
+    status.send_modify(|s| *s = live_status(w, h, name, hardware, s.viewers));
 }
 
-/// `Hardware (NVENC|AMF|QSV)` from the MFT friendly name, else `Hardware`; or `Software`.
-pub fn encoder_label(name: &str, hardware: bool) -> String {
-    if !hardware {
-        return "Software".into();
-    }
-    let vendor = [("NVIDIA", "NVENC"), ("AMD", "AMF"), ("Intel", "QSV")]
-        .into_iter()
-        .find(|(v, _)| name.contains(v));
-    match vendor {
-        Some((_, api)) => format!("Hardware ({api})"),
-        None => "Hardware".into(),
+/// The status of a running stream. `encoder` is the MFT's friendly name; the window
+/// turns it into a label.
+pub(crate) fn live_status(
+    width: u32,
+    height: u32,
+    encoder: &str,
+    hardware: bool,
+    viewers: u32,
+) -> LiveStatus {
+    LiveStatus {
+        width,
+        height,
+        fps: FPS,
+        hardware,
+        encoder: encoder.to_string(),
+        viewers,
     }
 }
 
@@ -356,21 +351,6 @@ mod tests {
             out.push((pid, pts));
         }
         out
-    }
-
-    #[test]
-    fn encoder_labels() {
-        assert_eq!(
-            encoder_label("NVIDIA H.264 Encoder MFT", true),
-            "Hardware (NVENC)"
-        );
-        assert_eq!(encoder_label("AMDh264Encoder", true), "Hardware (AMF)");
-        assert_eq!(
-            encoder_label("Intel® Quick Sync Video H.264 Encoder MFT", true),
-            "Hardware (QSV)"
-        );
-        assert_eq!(encoder_label("Other MFT", true), "Hardware");
-        assert_eq!(encoder_label("H264 Encoder MFT", false), "Software");
     }
 
     /// Captures a real window into memory only; nothing is shown or played.
