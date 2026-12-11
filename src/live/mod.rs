@@ -1,6 +1,8 @@
 pub mod audio;
 #[cfg(windows)]
 pub mod capture;
+#[cfg(windows)]
+pub mod encode;
 pub mod feed;
 pub mod fit;
 pub mod host;
