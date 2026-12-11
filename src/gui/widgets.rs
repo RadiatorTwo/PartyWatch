@@ -18,9 +18,19 @@ pub fn mix(c: Color32, to: Color32, t: f32) -> Color32 {
 }
 
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    tinted_card(ui, SURFACE, BORDER, add)
+}
+
+/// A card with its own fill and frame color.
+pub fn tinted_card<R>(
+    ui: &mut Ui,
+    fill: Color32,
+    stroke: Color32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
     egui::Frame::new()
-        .fill(SURFACE)
-        .stroke(border())
+        .fill(fill)
+        .stroke(Stroke::new(1.0, stroke))
         .corner_radius(R_CARD)
         .inner_margin(16)
         .show(ui, |ui| {
@@ -188,15 +198,15 @@ pub fn section_header(ui: &mut Ui, label: &str, right: LayoutJob) {
     });
 }
 
-/// The film's name in a row, shortened with "…"; the full name as tooltip.
-pub fn file_chip(ui: &mut Ui, name: &str) {
+/// A name in a row after `glyph`, shortened with "…"; the full name as tooltip.
+pub fn file_chip(ui: &mut Ui, glyph: &str, name: &str) {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
     let painter = ui.painter();
     painter.rect(rect, R_CONTROL, SURFACE, border(), StrokeKind::Inside);
     painter.text(
         pos2(rect.left() + 12.0, rect.center().y),
         Align2::LEFT_CENTER,
-        egui_phosphor::regular::FILM_STRIP,
+        glyph,
         icons(18.0),
         ACCENT_TEXT,
     );
