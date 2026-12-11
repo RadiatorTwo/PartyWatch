@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use windows::Foundation::Metadata::ApiInformation;
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
@@ -27,6 +27,9 @@ use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowPlacement, IsIconic, IsWindow, WINDOWPLACEMENT,
+};
 use windows::core::{HSTRING, Interface};
 
 use super::fit::fit;
@@ -71,14 +74,36 @@ pub fn create_device() -> Result<ID3D11Device> {
     Ok(device)
 }
 
+/// Smallest window side taken as a real size; a minimized window reports less.
+const MIN_WINDOW_SIDE: i32 = 64;
+
 /// Size of the window as captured (frame included), to pick the output size.
+/// A minimized window reports a tiny size, so its restored size is used instead.
 pub fn window_size(hwnd: isize) -> Result<(u32, u32)> {
     let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+    let hwnd = HWND(hwnd as _);
     // SAFETY: an invalid handle fails here.
-    let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(HWND(hwnd as _)) }
+    let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }
         .context("Fenster kann nicht aufgenommen werden")?;
     let size = item.Size()?;
-    Ok((size.Width.max(0) as u32, size.Height.max(0) as u32))
+    let usable = |w: i32, h: i32| w >= MIN_WINDOW_SIDE && h >= MIN_WINDOW_SIDE;
+    // SAFETY: plain Win32 query; a stale handle just reports false.
+    let (w, h) = if unsafe { IsIconic(hwnd) }.as_bool() || !usable(size.Width, size.Height) {
+        let mut placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `placement` is a valid out pointer with `length` set.
+        unsafe { GetWindowPlacement(hwnd, &raw mut placement) }.context("GetWindowPlacement")?;
+        let r = placement.rcNormalPosition;
+        (r.right - r.left, r.bottom - r.top)
+    } else {
+        (size.Width, size.Height)
+    };
+    if !usable(w, h) {
+        bail!("Das Fenster ist minimiert – bitte erst wiederherstellen.");
+    }
+    Ok((w as u32, h as u32))
 }
 
 pub struct Capture {
@@ -87,6 +112,7 @@ pub struct Capture {
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext1,
     rt_device: IDirect3DDevice,
+    hwnd: HWND,
     item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
@@ -179,6 +205,7 @@ impl Capture {
             video_device,
             video_context,
             rt_device,
+            hwnd: HWND(hwnd as _),
             item,
             pool,
             session,
@@ -204,7 +231,11 @@ impl Capture {
     pub fn next_frame(&mut self) -> Result<Option<VideoFrame>> {
         let mut target = self.t0 + self.tick * FRAME_100NS;
         loop {
-            if self.closed.load(Ordering::SeqCst) {
+            // `Closed` fires on an MTA thread without a message pump and may never
+            // arrive, so the window handle is checked as well.
+            // SAFETY: plain Win32 query; a destroyed handle reports false.
+            if self.closed.load(Ordering::SeqCst) || !unsafe { IsWindow(Some(self.hwnd)) }.as_bool()
+            {
                 return Ok(None);
             }
             let now = self.now();
