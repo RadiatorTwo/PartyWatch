@@ -317,6 +317,8 @@ impl App {
                 HostEvent::ViewerPaused { id, paused } => {
                     *last_pause = Some((id, paused));
                 }
+                // Live mode is shown from Task 9 on.
+                HostEvent::Live(_) | HostEvent::ViewerLive { .. } => {}
             },
             (
                 Msg::Client(ev),
@@ -331,7 +333,7 @@ impl App {
                     ..
                 },
             ) => match ev {
-                ClientEvent::Connected { name: n } => *name = Some(n),
+                ClientEvent::Connected { name: n, .. } => *name = Some(n),
                 ClientEvent::Link(l) => {
                     if let Some(l) = l {
                         host_down.update(l.received, now);
@@ -363,6 +365,8 @@ impl App {
                 ClientEvent::Progress { percent, .. } => *progress = percent,
                 ClientEvent::PauseAllowed(a) => *pause_allowed = Some(a),
                 ClientEvent::HostEnded => *host_ended = true,
+                // Live mode is shown from Task 9 on.
+                ClientEvent::Live(_) | ClientEvent::Buffer(_) | ClientEvent::Drops(_) => {}
             },
             _ => {}
         }

@@ -2,7 +2,9 @@ use crate::code::RoomCode;
 use crate::ledger::Ledger;
 use crate::mpv::{Launch, Mpv};
 use crate::piece::{Bitmap, piece_count, piece_span};
-use crate::proto::{self, Ctl, Have, Info, Kind, Link, Need, Open, PieceStatus, Request, State};
+use crate::proto::{
+    self, Ctl, Have, Info, Kind, Link, LiveStatus, Need, Open, PieceStatus, Request, State,
+};
 use crate::serve::{self, Server, Store};
 use anyhow::{Context, Result};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
@@ -46,6 +48,15 @@ pub enum HostEvent {
     ViewerPaused {
         id: String,
         paused: bool,
+    },
+    /// Live mode: the stream's status, with the viewer count filled in; sent on every change.
+    Live(LiveStatus),
+    /// Live mode: sent with every `Viewer` event. `backlog` is the media time queued for
+    /// the viewer, `drops` how often its queue was dropped to the next keyframe.
+    ViewerLive {
+        id: String,
+        backlog: Duration,
+        drops: u32,
     },
 }
 
@@ -140,7 +151,12 @@ pub async fn run(
     Ok(())
 }
 
-async fn announce(ep: Endpoint, relay: bool, code: RoomCode, events: UnboundedSender<HostEvent>) {
+pub(crate) async fn announce(
+    ep: Endpoint,
+    relay: bool,
+    code: RoomCode,
+    events: UnboundedSender<HostEvent>,
+) {
     let published = relay && proto::wait_published(&ep, PUBLISH_BUDGET).await;
     let _ = events.send(HostEvent::Ready {
         code: code.to_string(),

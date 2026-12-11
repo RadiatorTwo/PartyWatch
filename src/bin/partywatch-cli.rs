@@ -3,6 +3,7 @@ use partywatch::client::{self, ClientEvent};
 use partywatch::code::JoinTarget;
 use partywatch::host::{self, HostEvent};
 use partywatch::mpv;
+use partywatch::proto::LiveStatus;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tokio::sync::mpsc;
@@ -59,9 +60,9 @@ async fn main() -> anyhow::Result<()> {
         } => {
             let (tx, mut rx) = mpsc::unbounded_channel();
             tokio::spawn(async move {
-                let mut shown = HashMap::new();
+                let (mut shown, mut drops) = (HashMap::new(), HashMap::new());
                 while let Some(ev) = rx.recv().await {
-                    print_host(ev, &mut shown);
+                    print_host(ev, &mut shown, &mut drops);
                 }
             });
             let (_allow, allowed) = tokio::sync::watch::channel(!no_viewer_pause);
@@ -75,7 +76,12 @@ async fn main() -> anyhow::Result<()> {
                 let mut shown = (None, 0);
                 while let Some(ev) = rx.recv().await {
                     match ev {
-                        ClientEvent::Connected { name } => info!("connected, host plays {name}"),
+                        ClientEvent::Connected { name, live: false } => {
+                            info!("connected, host plays {name}")
+                        }
+                        ClientEvent::Connected { name, live: true } => {
+                            info!("connected, host shares {name} live")
+                        }
                         ClientEvent::Link(link) if link.map(|l| l.relay) != last => {
                             last = link.map(|l| l.relay);
                             info!("link: {}", link.map_or("unknown".into(), |l| l.to_string()));
@@ -94,6 +100,9 @@ async fn main() -> anyhow::Result<()> {
                         }
                         ClientEvent::PauseAllowed(false) => info!("host forbids pausing"),
                         ClientEvent::HostEnded => info!("host ended the session"),
+                        ClientEvent::Live(s) => info!("live: {}", live_status(&s)),
+                        ClientEvent::Buffer(secs) => tracing::debug!("buffer {secs:.1} s"),
+                        ClientEvent::Drops(n) => warn!("{n} drops, connection too slow"),
                     }
                 }
             });
@@ -106,8 +115,8 @@ async fn ctrl_c() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-/// `shown`: the 10 % step last logged per viewer.
-fn print_host(ev: HostEvent, shown: &mut HashMap<String, u8>) {
+/// `shown`: the 10 % step last logged per viewer; `drops`: its drop count last logged.
+fn print_host(ev: HostEvent, shown: &mut HashMap<String, u8>, drops: &mut HashMap<String, u32>) {
     match ev {
         HostEvent::Ready {
             code,
@@ -135,12 +144,31 @@ Ticket: {ticket}
         }
         HostEvent::ViewerLeft { id } => {
             shown.remove(&id);
+            drops.remove(&id);
             info!("{id} left");
         }
         HostEvent::ViewerPaused { id, paused } => {
             info!("{id} {}", if paused { "paused" } else { "resumed" });
         }
+        HostEvent::Live(s) => info!("live: {}", live_status(&s)),
+        HostEvent::ViewerLive {
+            id,
+            backlog,
+            drops: n,
+        } => {
+            tracing::debug!("{id}: backlog {:.1} s, {n} drops", backlog.as_secs_f64());
+            if drops.insert(id.clone(), n).unwrap_or(0) != n {
+                warn!("{id}: {n} drops, connection too slow");
+            }
+        }
     }
+}
+
+fn live_status(s: &LiveStatus) -> String {
+    format!(
+        "{}x{} @ {} fps, {}, {} viewers",
+        s.width, s.height, s.fps, s.encoder, s.viewers
+    )
 }
 
 /// True when `progress` reached another 10 % step for viewer `id`.
