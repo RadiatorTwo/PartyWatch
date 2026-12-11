@@ -9,6 +9,8 @@ use tokio::sync::broadcast;
 use super::wire::Chunk;
 
 const BROADCAST_CAPACITY: usize = 1024;
+/// Longest stored GOP (10 s in 90 kHz ticks), in case an encoder ignores keyframe requests.
+const GOP_CAP_PTS: u64 = 900_000;
 
 struct FeedInner {
     gop: Vec<Chunk>,
@@ -36,8 +38,18 @@ impl Feed {
         let mut g = self.inner.lock().unwrap();
         if c.key {
             g.gop.clear();
+            g.gop.push(c.clone());
+        } else if g
+            .gop
+            .first()
+            .is_some_and(|f| c.pts.saturating_sub(f.pts) <= GOP_CAP_PTS)
+        {
+            g.gop.push(c.clone());
+        } else {
+            // No GOP to extend, or it would span more than the cap: late joiners
+            // wait for the next keyframe instead.
+            g.gop.clear();
         }
-        g.gop.push(c.clone());
         if let Some(tx) = &g.tx {
             let _ = tx.send(c);
         }
@@ -163,6 +175,33 @@ mod tests {
             f.publish(ch(100 + i, i % 60 == 0));
         }
         assert!(f.subscribe().0.len() <= 60);
+    }
+
+    #[test]
+    fn gop_is_capped_without_keys() {
+        let f = Feed::new();
+        f.publish(ch(0, true));
+        // 10 s of non-key chunks at 30 fps: exactly at the cap, still kept.
+        let mut pts = 3000;
+        while pts <= GOP_CAP_PTS {
+            f.publish(ch(pts, false));
+            pts += 3000;
+        }
+        assert_eq!(f.subscribe().0.len(), 301);
+        // One more would exceed 10 s: the stored GOP is dropped.
+        f.publish(ch(pts, false));
+        assert!(f.subscribe().0.is_empty());
+        // A long run without keys never grows past the cap again.
+        for _ in 0..10_000 {
+            pts += 3000;
+            f.publish(ch(pts, false));
+        }
+        assert!(f.subscribe().0.is_empty());
+        // The next key starts a fresh GOP.
+        f.publish(ch(pts + 3000, true));
+        let snap = f.subscribe().0;
+        assert_eq!(snap.len(), 1);
+        assert!(snap[0].key);
     }
 
     #[test]
