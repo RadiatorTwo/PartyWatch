@@ -71,6 +71,16 @@ pub fn create_device() -> Result<ID3D11Device> {
     Ok(device)
 }
 
+/// Size of the window as captured (frame included), to pick the output size.
+pub fn window_size(hwnd: isize) -> Result<(u32, u32)> {
+    let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+    // SAFETY: an invalid handle fails here.
+    let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(HWND(hwnd as _)) }
+        .context("Fenster kann nicht aufgenommen werden")?;
+    let size = item.Size()?;
+    Ok((size.Width.max(0) as u32, size.Height.max(0) as u32))
+}
+
 pub struct Capture {
     device: ID3D11Device,
     context: ID3D11DeviceContext,

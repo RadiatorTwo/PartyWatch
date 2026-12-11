@@ -6,6 +6,8 @@ pub mod encode;
 pub mod feed;
 pub mod fit;
 pub mod host;
+#[cfg(windows)]
+pub mod source;
 pub mod ts;
 pub mod view;
 pub mod window;

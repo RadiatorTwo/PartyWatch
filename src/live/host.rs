@@ -3,8 +3,13 @@
 //! onto the viewer's live stream, so a slow viewer only ever loses its own data.
 
 use super::feed::{Backlog, Feed};
+use super::window::{self, WindowEntry};
 use super::wire::write_chunk;
+#[cfg(windows)]
+use crate::code::RoomCode;
 use crate::host::HostEvent;
+#[cfg(windows)]
+use crate::host::announce;
 use crate::proto::{self, Ctl, Info, Kind, LiveStatus, Open};
 use anyhow::{Result, anyhow, bail};
 use iroh::Endpoint;
@@ -22,6 +27,69 @@ use tracing::{debug, info, warn};
 const BACKLOG: Duration = Duration::from_secs(3);
 /// Often enough for the window to show smooth transfer rates.
 const LINK_EVERY: Duration = Duration::from_millis(250);
+
+/// Shares `window` until `stop` completes or the window is closed, then closes the
+/// room and the endpoint so viewers notice at once.
+#[cfg(windows)]
+pub async fn run(
+    window: WindowEntry,
+    relay: bool,
+    events: UnboundedSender<HostEvent>,
+    stop: impl Future<Output = ()>,
+) -> Result<()> {
+    use super::source::Source;
+
+    window::supported().map_err(anyhow::Error::msg)?;
+    let code = RoomCode::random();
+    let ep = proto::bind(relay, Some(code.secret_key())).await?;
+    let feed = Feed::new();
+    let (status, status_rx) = watch::channel(LiveStatus {
+        width: 0,
+        height: 0,
+        fps: 0,
+        hardware: false,
+        encoder: String::new(),
+        viewers: 0,
+    });
+    // Starting blocks on capture and encoder setup.
+    let started = {
+        let (window, feed) = (window.clone(), feed.clone());
+        tokio::task::spawn_blocking(move || Source::start(&window, feed, status)).await
+    };
+    let source = match started.map_err(anyhow::Error::from).and_then(|r| r) {
+        Ok(s) => s,
+        Err(e) => {
+            ep.close().await;
+            return Err(e);
+        }
+    };
+    let mut tasks = JoinSet::new();
+    tasks.spawn(announce(ep.clone(), relay, code, events.clone()));
+    // The room reports every status change as `HostEvent::Live`.
+    let room = LiveRoom::open(ep.clone(), window.title, feed, status_rx, events);
+
+    let res = tokio::select! {
+        _ = stop => Ok(()),
+        r = source.ended() => r.and_then(|()| Err(anyhow!("Das geteilte Fenster wurde geschlossen."))),
+    };
+    // Dropping joins the worker threads and closes the feed.
+    let _ = tokio::task::spawn_blocking(move || drop(source)).await;
+    room.close().await;
+    tasks.shutdown().await;
+    ep.close().await;
+    res
+}
+
+/// Live mode needs Windows.
+#[cfg(not(windows))]
+pub async fn run(
+    _window: WindowEntry,
+    _relay: bool,
+    _events: UnboundedSender<HostEvent>,
+    _stop: impl Future<Output = ()>,
+) -> Result<()> {
+    window::supported().map_err(anyhow::Error::msg)
+}
 
 /// Accepts viewers on an endpoint and streams the feed to them. Closing the feed ends
 /// every live stream; `close` ends the viewers' connections.
