@@ -117,7 +117,12 @@ impl Default for TsMuxer {
 
 impl TsMuxer {
     pub fn new() -> Self {
-        Self { cc_pat: 0, cc_pmt: 0, cc_video: 0, cc_audio: 0 }
+        Self {
+            cc_pat: 0,
+            cc_pmt: 0,
+            cc_video: 0,
+            cc_audio: 0,
+        }
     }
 
     pub fn video(&mut self, pts: u64, annexb: &[u8], key: bool) -> Chunk {
@@ -127,15 +132,29 @@ impl TsMuxer {
             psi_packet(PMT_PID, &mut self.cc_pmt, &pmt(), &mut out);
         }
         let data = pes(0xE0, pts, annexb, false);
-        packetize(VIDEO_PID, &mut self.cc_video, &data, Some((pts & PTS_MASK, key)), &mut out);
-        Chunk { pts, key, data: Bytes::from(out) }
+        packetize(
+            VIDEO_PID,
+            &mut self.cc_video,
+            &data,
+            Some((pts & PTS_MASK, key)),
+            &mut out,
+        );
+        Chunk {
+            pts,
+            key,
+            data: Bytes::from(out),
+        }
     }
 
     pub fn audio(&mut self, pts: u64, adts_frame: &[u8]) -> Chunk {
         let mut out = Vec::with_capacity(adts_frame.len() + 400);
         let data = pes(0xC0, pts, adts_frame, true);
         packetize(AUDIO_PID, &mut self.cc_audio, &data, None, &mut out);
-        Chunk { pts, key: false, data: Bytes::from(out) }
+        Chunk {
+            pts,
+            key: false,
+            data: Bytes::from(out),
+        }
     }
 }
 

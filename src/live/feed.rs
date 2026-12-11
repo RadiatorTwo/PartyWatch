@@ -24,7 +24,12 @@ pub struct Feed {
 impl Feed {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
-        Self { inner: Arc::new(Mutex::new(FeedInner { gop: Vec::new(), tx: Some(tx) })) }
+        Self {
+            inner: Arc::new(Mutex::new(FeedInner {
+                gop: Vec::new(),
+                tx: Some(tx),
+            })),
+        }
     }
 
     pub fn publish(&self, c: Chunk) {
@@ -76,7 +81,12 @@ pub struct Backlog {
 
 impl Backlog {
     pub fn new(limit: Duration) -> Self {
-        Self { q: VecDeque::new(), limit, waiting_key: true, drops: 0 }
+        Self {
+            q: VecDeque::new(),
+            limit,
+            waiting_key: true,
+            drops: 0,
+        }
     }
 
     pub fn push(&mut self, c: Chunk) {
@@ -128,7 +138,11 @@ mod tests {
     use bytes::Bytes;
 
     fn ch(pts: u64, key: bool) -> Chunk {
-        Chunk { pts, key, data: Bytes::from_static(b"x") }
+        Chunk {
+            pts,
+            key,
+            data: Bytes::from_static(b"x"),
+        }
     }
 
     #[test]
@@ -172,7 +186,10 @@ mod tests {
         let f = Feed::new();
         let (_s, mut rx) = f.subscribe();
         f.close();
-        assert!(matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Closed)));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Closed)
+        ));
     }
 
     #[test]
