@@ -38,6 +38,7 @@ pub async fn run(
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
     use super::source::Source;
+    use anyhow::Context as _;
 
     window::supported().map_err(anyhow::Error::msg)?;
     let code = RoomCode::random();
@@ -56,7 +57,11 @@ pub async fn run(
         let (window, feed) = (window.clone(), feed.clone());
         tokio::task::spawn_blocking(move || Source::start(&window, feed, status)).await
     };
-    let source = match started.map_err(anyhow::Error::from).and_then(|r| r) {
+    let source = match started
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r)
+        .context("Aufnahme konnte nicht gestartet werden")
+    {
         Ok(s) => s,
         Err(e) => {
             ep.close().await;
@@ -70,7 +75,10 @@ pub async fn run(
 
     let res = tokio::select! {
         _ = stop => Ok(()),
-        r = source.ended() => r.and_then(|()| Err(anyhow!("Das geteilte Fenster wurde geschlossen."))),
+        r = source.ended() => match r {
+            Ok(()) => Err(anyhow!("Das geteilte Fenster wurde geschlossen.")),
+            Err(e) => Err(e.context("Übertragung abgebrochen")),
+        },
     };
     // Dropping joins the worker threads and closes the feed.
     let _ = tokio::task::spawn_blocking(move || drop(source)).await;
