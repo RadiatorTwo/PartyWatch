@@ -1,7 +1,7 @@
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use partywatch::host::{HostEvent, Room};
 use partywatch::piece::{Bitmap, PIECE_SIZE};
-use partywatch::proto::{self, ALPN, Ctl, Info, Need, Open, PieceStatus, Request, State};
+use partywatch::proto::{self, ALPN, Ctl, Info, Kind, Need, Open, PieceStatus, Request, State};
 use partywatch::serve;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -17,7 +17,12 @@ async fn viewer(
         .await
         .unwrap();
     let info: Info = proto::read_msg(&mut ctl).await.unwrap();
-    assert_eq!(info.size, 3 * PIECE_SIZE);
+    assert_eq!(
+        info.kind,
+        Kind::File {
+            size: 3 * PIECE_SIZE
+        }
+    );
     let _: Ctl = proto::read_msg(&mut ctl).await.unwrap();
     (ep, conn, (send, ctl))
 }
@@ -52,7 +57,9 @@ async fn room(
     let (events, events_rx) = mpsc::unbounded_channel();
     let info = Info {
         name: "film.bin".into(),
-        size: 3 * PIECE_SIZE,
+        kind: Kind::File {
+            size: 3 * PIECE_SIZE,
+        },
     };
     let (requests, requests_rx) = mpsc::unbounded_channel();
     let room = Room::open(host.clone(), path, info, state, events, requests);
@@ -75,7 +82,7 @@ async fn spoofed_address_is_rejected() {
     let (_b_ep, _b, (_b_send, mut b_ctl)) = viewer(host.addr()).await;
     match proto::read_msg(&mut b_ctl).await.unwrap() {
         Ctl::Peers(p) => assert!(p.is_empty(), "spoofed viewer listed: {p:?}"),
-        Ctl::State(_) => panic!("expected the first peer list"),
+        Ctl::State(_) | Ctl::Live(_) | Ctl::Drops(_) => panic!("expected the first peer list"),
     }
 
     room.close().await;

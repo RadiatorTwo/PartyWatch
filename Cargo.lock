@@ -3979,6 +3979,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "axum",
+ "bytes",
  "clap",
  "eframe",
  "egui-phosphor",

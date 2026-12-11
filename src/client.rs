@@ -3,7 +3,7 @@ use crate::code::JoinTarget;
 use crate::mpv::{Launch, Mpv};
 use crate::piece::{piece_at, piece_span};
 use crate::planner;
-use crate::proto::{self, Ctl, Info, Link, Open, Request, State};
+use crate::proto::{self, Ctl, Info, Kind, Link, Open, Request, State};
 use crate::swarm::{Swarm, SwarmEvent};
 use anyhow::{Context, Result, bail};
 use axum::body::{Body, Bytes};
@@ -107,7 +107,10 @@ pub async fn run(
     let (mut send, mut ctl) = conn.open_bi().await?;
     proto::write_msg(&mut send, &Open::Control { addr: ep.addr() }).await?;
     let info: Info = proto::read_msg(&mut ctl).await?;
-    let cache = cache::create(info.size)?;
+    let Kind::File { size } = info.kind else {
+        bail!("Live-Modus noch nicht unterstützt");
+    };
+    let cache = cache::create(size)?;
     let _ = events.send(ClientEvent::Connected {
         name: info.name.clone(),
     });
@@ -135,6 +138,7 @@ pub async fn run(
                 Ctl::Peers(list) => {
                     peers_tx.send_replace(list);
                 }
+                Ctl::Live(_) | Ctl::Drops(_) => {}
             }
         }
     });
@@ -216,7 +220,7 @@ pub async fn run(
         // mpv knows the duration once the file is open; the urgent window follows the bitrate.
         if !windowed && let Ok(duration) = player.get_f64("duration").await {
             windowed = true;
-            let pieces = planner::window(info.size, duration);
+            let pieces = planner::window(size, duration);
             tracing::info!("urgent window: {pieces} pieces for {duration:.0} s");
             if let Some(swarm) = &*swarm.lock().unwrap() {
                 swarm.set_window(pieces);
