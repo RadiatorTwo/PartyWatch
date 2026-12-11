@@ -1,5 +1,9 @@
+#[cfg(windows)]
+pub mod capture;
 pub mod feed;
+pub mod fit;
 pub mod host;
 pub mod ts;
 pub mod view;
+pub mod window;
 pub mod wire;
