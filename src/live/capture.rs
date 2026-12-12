@@ -1,5 +1,5 @@
-//! Window capture via Windows.Graphics.Capture, converted to NV12 at a fixed
-//! output size and paced to 30 fps on the QPC clock.
+//! Window capture via Windows.Graphics.Capture, tone-mapped to SDR, converted
+//! to NV12 at a fixed output size and paced to 30 fps on the QPC clock.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,11 +33,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, Interface};
 
 use super::fit::fit;
+use super::tonemap::{Tonemap, sdr_white};
 
 /// One frame period at 30 fps in 100 ns units.
 const FRAME_100NS: i64 = 10_000_000 / 30;
 const POOL_BUFFERS: i32 = 2;
-const PIXEL_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
+/// FP16 scRGB: an HDR desktop delivered as BGRA8 is clipped and overexposed.
+const PIXEL_FORMAT: DirectXPixelFormat = DirectXPixelFormat::R16G16B16A16Float;
+/// Ticks between SDR white level queries, so a moved window follows its monitor.
+const WHITE_REFRESH_TICKS: i64 = 30;
 
 pub struct VideoFrame {
     /// NV12, `out_w × out_h`. A fresh texture per converted frame; repeats share it.
@@ -124,6 +128,9 @@ pub struct Capture {
     out_w: u32,
     out_h: u32,
     processor: Option<Processor>,
+    tonemap: Tonemap,
+    /// SDR white of the window's monitor in scRGB units.
+    white: f32,
     last: Option<ID3D11Texture2D>,
     qpc_freq: i64,
     t0: i64,
@@ -217,6 +224,8 @@ impl Capture {
             out_w,
             out_h,
             processor: None,
+            tonemap: Tonemap::new(device)?,
+            white: sdr_white(HWND(hwnd as _)),
             last: None,
             qpc_freq,
             t0: 0,
@@ -252,6 +261,9 @@ impl Capture {
             std::thread::sleep(Duration::from_nanos(wait));
         }
         self.tick += 1;
+        if self.tick % WHITE_REFRESH_TICKS == 0 {
+            self.white = sdr_white(self.hwnd);
+        }
 
         let frame = self.latest.lock().unwrap().take();
         if let Some(frame) = frame {
@@ -289,7 +301,8 @@ impl Capture {
         }
         let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
         // SAFETY: plain COM calls on live objects.
-        let source: ID3D11Texture2D = unsafe { access.GetInterface()? };
+        let captured: ID3D11Texture2D = unsafe { access.GetInterface()? };
+        let source = self.tonemap.run(&captured, self.white)?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { source.GetDesc(&raw mut desc) };
         // The surface keeps the old pool size until the recreated pool delivers.

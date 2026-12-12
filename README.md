@@ -29,7 +29,8 @@ Statt einer Datei kann der Host ein Programmfenster live übertragen, z. B. eine
 
 - Ausgabe bis 1920×1080 bei 30 fps, der Software-Encoder liefert bis 1280×720. `PARTYWATCH_SOFTWARE_ENCODER=1` erzwingt den Software-Encoder.
 - Übertragen wird nur der Ton des geteilten Programms (bei einem Browser alle Tabs).
-- DRM-geschützte Inhalte werden nicht übertragen.
+- DRM-geschützte Inhalte (Netflix, Amazon Prime, Disney+ u. a.) werden nicht übertragen: Die Videofläche bleibt bei den Zuschauern schwarz.
+- Bei eingeschaltetem Windows-HDR wird das Bild auf die eingestellte SDR-Inhaltshelligkeit umgerechnet; HDR-Lichter darüber werden abgeschnitten.
 - Zuschauer können nicht spulen. Die CLI kann Live-Räume betreten, aber keine hosten.
 
 ## Kommandozeile
