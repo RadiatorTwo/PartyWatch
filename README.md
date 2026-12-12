@@ -19,6 +19,20 @@ Das mitgelieferte mpv ist ein unveränderter Build von [shinchiro/mpv-winbuild-c
 
 Das Fenster zeigt pro Verbindung, ob sie **direkt** oder über ein **Relay** läuft, den Ping und die Übertragungsrate. Der Host sieht, was er an jeden Zuschauer sendet; ein Zuschauer sieht, was er vom Host und von den anderen Zuschauern lädt und an sie sendet. Falls ein Code nicht gefunden wird: Der Host kann mit "Ticket kopieren" ein langes Ticket weitergeben, das ebenfalls ins Code-Feld passt.
 
+## Fenster teilen (Live)
+
+Statt einer Datei kann der Host ein Programmfenster live übertragen, z. B. einen Browser mit einem Stream. Voraussetzung: Windows 10 ab Version 2004.
+
+**Teilen:** Auf der Startseite bei "Fenster teilen" auf "Fenster auswählen…" klicken und ein Fenster wählen. Der Code erscheint wie gewohnt. Der Host sieht "Du teilst" mit Auflösung, Bildrate und Encoder (Hardware NVENC/AMF/QSV oder Software) sowie pro Zuschauer Rückstand und Aussetzer. "Teilen beenden" beendet die Sitzung für alle; schließt der Host das geteilte Fenster, endet sie ebenfalls. Explorer, PartyWatch selbst und mpv-Fenster stehen nicht zur Auswahl.
+
+**Zuschauen:** Beitreten wie gewohnt mit dem Code; das Bild läuft in mpv. Angezeigt werden Puffer und Aussetzer. Pausieren wirkt nur lokal, beim Fortsetzen springt mpv zurück zum Live-Bild. Die erwartete Verzögerung beträgt 3–5 s.
+
+- Ausgabe bis 1920×1080 bei 30 fps, der Software-Encoder liefert bis 1280×720. `PARTYWATCH_SOFTWARE_ENCODER=1` erzwingt den Software-Encoder.
+- Übertragen wird nur der Ton des geteilten Programms (bei einem Browser alle Tabs).
+- DRM-geschützte Inhalte (Netflix, Amazon Prime, Disney+ u. a.) werden nicht übertragen: Die Videofläche bleibt bei den Zuschauern schwarz.
+- Bei eingeschaltetem Windows-HDR wird das Bild auf die eingestellte SDR-Inhaltshelligkeit umgerechnet; HDR-Lichter darüber werden abgeschnitten.
+- Zuschauer können nicht spulen. Die CLI kann Live-Räume betreten, aber keine hosten.
+
 ## Kommandozeile
 
 `partywatch-cli.exe` für Tests und Skripte, als eigenes ZIP `PartyWatch-cli-vX.Y.Z-windows-x64.zip` (ohne mpv; `--mpv <pfad>` angeben, mpv in den `PATH` legen oder die CLI in den Ordner der Fenster-Version kopieren):

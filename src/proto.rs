@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt;
 use std::time::Duration;
 
-pub const ALPN: &[u8] = b"partywatch/3";
+pub const ALPN: &[u8] = b"partywatch/4";
 const MAX_MSG: usize = 64 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -27,6 +27,8 @@ pub enum Open {
         index: u32,
         need: Need,
     },
+    /// Viewer to host: the host writes live chunks, the viewer sends nothing.
+    Live,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -41,6 +43,19 @@ pub enum Need {
 pub enum Ctl {
     State(State),
     Peers(Vec<EndpointAddr>),
+    Live(LiveStatus),
+    /// Chunks the host dropped for this viewer so far.
+    Drops(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveStatus {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub hardware: bool,
+    pub encoder: String,
+    pub viewers: u32,
 }
 
 /// Viewer to host on the control stream.
@@ -63,10 +78,16 @@ pub enum PieceStatus {
     Elsewhere,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Info {
     pub name: String,
-    pub size: u64,
+    pub kind: Kind,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub enum Kind {
+    File { size: u64 },
+    Live,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -221,6 +242,18 @@ mod tests {
             .to_string(),
             "Relay, 120 ms"
         );
+    }
+
+    #[test]
+    fn info_kind_roundtrip() {
+        for kind in [Kind::File { size: 5 }, Kind::Live] {
+            let info = Info {
+                name: "x".into(),
+                kind,
+            };
+            let bytes = postcard::to_allocvec(&info).unwrap();
+            assert_eq!(postcard::from_bytes::<Info>(&bytes).unwrap(), info);
+        }
     }
 
     #[tokio::test]

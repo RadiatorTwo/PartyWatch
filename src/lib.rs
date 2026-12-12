@@ -4,6 +4,7 @@ pub mod code;
 pub mod gui;
 pub mod host;
 pub mod ledger;
+pub mod live;
 pub mod mpv;
 pub mod piece;
 pub mod planner;

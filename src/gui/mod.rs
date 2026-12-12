@@ -1,5 +1,6 @@
 //! The window: share a film or join by code.
 
+mod live;
 mod stats;
 mod theme;
 mod widgets;
@@ -7,8 +8,9 @@ mod widgets;
 use crate::client::{self, ClientEvent, PeerLink};
 use crate::code::JoinTarget;
 use crate::host::{self, HostEvent};
+use crate::live::window::WindowEntry;
 use crate::mpv::{self, Launch};
-use crate::proto::Link;
+use crate::proto::{Link, LiveStatus};
 use eframe::egui::{
     self, Align, Align2, Color32, Layout, Margin, Rect, RichText, Sense, StrokeKind, Ui, UiBuilder,
     pos2, vec2,
@@ -75,6 +77,8 @@ struct ViewerRow {
     progress: u8,
     /// What we send to the viewer.
     up: Rate,
+    /// Live mode: media time queued for the viewer, and its drops so far.
+    live: Option<(Duration, u32)>,
 }
 
 /// Another viewer as a viewer sees it.
@@ -86,7 +90,12 @@ struct PeerRow {
 
 enum View {
     Start,
+    /// Choosing a window to share.
+    Pick {
+        windows: Vec<WindowEntry>,
+    },
     Hosting {
+        /// The film's file name, or the shared window's title.
         name: String,
         ready: Option<Ready>,
         /// In join order.
@@ -96,6 +105,10 @@ enum View {
         viewer_pause: watch::Sender<bool>,
         /// Last pause or resume by a viewer: who, and whether paused.
         last_pause: Option<(String, bool)>,
+        /// Sharing a window rather than a film.
+        is_live: bool,
+        /// Live mode: the stream's status once it runs.
+        live: Option<LiveStatus>,
     },
     Joined {
         /// The room code joined with; `None` for a ticket.
@@ -109,6 +122,14 @@ enum View {
         progress: u8,
         pause_allowed: Option<bool>,
         host_ended: bool,
+        /// The host shares a window.
+        live: bool,
+        /// Live mode: the host's stream status.
+        status: Option<LiveStatus>,
+        /// Live mode: seconds in mpv's buffer.
+        buffer: Option<f64>,
+        /// Live mode: how often the host dropped data for us.
+        drops: u32,
     },
 }
 
@@ -135,6 +156,8 @@ struct App {
     copied: Option<(Copied, Instant)>,
     /// Window height last asked for.
     height: f32,
+    /// Whether this system can share a window, else why not.
+    live_support: Result<(), String>,
 }
 
 impl App {
@@ -153,6 +176,7 @@ impl App {
             error: None,
             copied: None,
             height: 420.0,
+            live_support: crate::live::window::supported(),
         }
     }
 
@@ -221,6 +245,8 @@ impl App {
             joined: 0,
             viewer_pause,
             last_pause: None,
+            is_live: false,
+            live: None,
         };
     }
 
@@ -249,6 +275,10 @@ impl App {
             progress: 0,
             pause_allowed: None,
             host_ended: false,
+            live: false,
+            status: None,
+            buffer: None,
+            drops: 0,
         };
     }
 
@@ -276,6 +306,7 @@ impl App {
                     viewers,
                     joined,
                     last_pause,
+                    live,
                     ..
                 },
             ) => match ev {
@@ -301,6 +332,7 @@ impl App {
                                 link: None,
                                 progress: 0,
                                 up: Rate::default(),
+                                live: None,
                             });
                             viewers.last_mut().unwrap()
                         }
@@ -317,6 +349,13 @@ impl App {
                 HostEvent::ViewerPaused { id, paused } => {
                     *last_pause = Some((id, paused));
                 }
+                HostEvent::Live(s) => *live = Some(s),
+                HostEvent::ViewerLive { id, backlog, drops } => {
+                    // Before the viewer's row exists it is ignored; the next update fills it.
+                    if let Some(row) = viewers.iter_mut().find(|v| v.id == id) {
+                        row.live = Some((backlog, drops));
+                    }
+                }
             },
             (
                 Msg::Client(ev),
@@ -328,10 +367,17 @@ impl App {
                     progress,
                     pause_allowed,
                     host_ended,
+                    live,
+                    status,
+                    buffer,
+                    drops,
                     ..
                 },
             ) => match ev {
-                ClientEvent::Connected { name: n } => *name = Some(n),
+                ClientEvent::Connected { name: n, live: l } => {
+                    *name = Some(n);
+                    *live = l;
+                }
                 ClientEvent::Link(l) => {
                     if let Some(l) = l {
                         host_down.update(l.received, now);
@@ -363,6 +409,9 @@ impl App {
                 ClientEvent::Progress { percent, .. } => *progress = percent,
                 ClientEvent::PauseAllowed(a) => *pause_allowed = Some(a),
                 ClientEvent::HostEnded => *host_ended = true,
+                ClientEvent::Live(s) => *status = Some(s),
+                ClientEvent::Buffer(b) => *buffer = Some(b),
+                ClientEvent::Drops(n) => *drops = n,
             },
             _ => {}
         }
@@ -371,12 +420,19 @@ impl App {
     /// The window height the current view wants.
     fn wanted_height(&self) -> f32 {
         match &self.view {
-            View::Start => 420.0 + if self.error.is_some() { 36.0 } else { 0.0 },
-            View::Hosting { ready, viewers, .. } => {
+            View::Start => 560.0 + if self.error.is_some() { 36.0 } else { 0.0 },
+            View::Pick { .. } => 560.0,
+            View::Hosting {
+                ready,
+                viewers,
+                is_live,
+                ..
+            } => {
                 let warn = ready.as_ref().is_some_and(|r| !r.published);
                 let base = if viewers.is_empty() { 420.0 } else { 600.0 };
-                base + if warn { 22.0 } else { 0.0 }
+                base + if warn { 22.0 } else { 0.0 } + if *is_live { 22.0 } else { 0.0 }
             }
+            View::Joined { live: true, .. } => 460.0,
             View::Joined { .. } => 500.0,
         }
     }
@@ -452,6 +508,13 @@ impl App {
             self.share(ui.ctx(), file);
             return;
         }
+        ui.add_space(12.0);
+        if self.window_card(ui) {
+            self.view = View::Pick {
+                windows: crate::live::window::list(),
+            };
+            return;
+        }
         ui.add_space(18.0);
 
         // "oder"
@@ -501,6 +564,8 @@ impl App {
             viewers,
             viewer_pause,
             last_pause,
+            is_live,
+            live: status,
             ..
         } = &self.view
         else {
@@ -512,7 +577,12 @@ impl App {
         ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
             section_label(ui, "Du teilst");
             ui.add_space(6.0);
-            file_chip(ui, name);
+            if *is_live {
+                file_chip(ui, icon::APP_WINDOW, name);
+                live::status_line(ui, status.as_ref(), "Aufnahme startet…");
+            } else {
+                file_chip(ui, icon::FILM_STRIP, name);
+            }
             ui.add_space(GAP);
 
             card(ui, |ui| match ready {
@@ -609,17 +679,16 @@ impl App {
                             if i > 0 {
                                 ui.add_space(6.0);
                             }
-                            viewer_row(ui, v);
+                            viewer_row(ui, v, *is_live);
                         }
                     });
                 ui.add_space(8.0);
-                ui.label(
-                    RichText::new(
-                        "↑ = was du an diesen Zuschauer sendest. Zuschauer laden zusätzlich voneinander.",
-                    )
-                    .font(inter(12.0))
-                    .color(TEXT_MUTED),
-                );
+                let text = if *is_live {
+                    "↑ = was du an diesen Zuschauer sendest."
+                } else {
+                    "↑ = was du an diesen Zuschauer sendest. Zuschauer laden zusätzlich voneinander."
+                };
+                ui.label(RichText::new(text).font(inter(12.0)).color(TEXT_MUTED));
                 if let Some((id, paused)) = last_pause {
                     let who = viewers
                         .iter()
@@ -641,8 +710,9 @@ impl App {
                 .max_rect(footer)
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
+                // Viewers only pause for themselves in live mode.
                 let mut allow = *viewer_pause.borrow();
-                if toggle(ui, &mut allow, "Zuschauer dürfen pausieren").changed() {
+                if !*is_live && toggle(ui, &mut allow, "Zuschauer dürfen pausieren").changed() {
                     viewer_pause.send_replace(allow);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -678,6 +748,10 @@ impl App {
             progress,
             pause_allowed,
             host_ended,
+            live: is_live,
+            status,
+            buffer,
+            drops,
         } = &self.view
         else {
             return;
@@ -703,9 +777,32 @@ impl App {
             });
             ui.add_space(GAP);
 
+            let name = name.as_deref().unwrap_or("…");
+            if *is_live {
+                section_label(ui, "Live");
+                ui.add_space(6.0);
+                file_chip(ui, icon::APP_WINDOW, name);
+                live::status_line(ui, status.as_ref(), "…");
+                ui.add_space(GAP);
+                live::connection_card(
+                    ui,
+                    link.as_ref(),
+                    host_down.get(),
+                    status.as_ref(),
+                    *buffer,
+                    *drops,
+                );
+                ui.add_space(GAP);
+                hint(
+                    ui,
+                    icon::INFO,
+                    "Pausieren gilt nur für dich – danach geht es live weiter.",
+                );
+                return;
+            }
             section_label(ui, "Film");
             ui.add_space(6.0);
-            file_chip(ui, name.as_deref().unwrap_or("…"));
+            file_chip(ui, icon::FILM_STRIP, name);
             ui.add_space(GAP);
 
             let down_total = host_down.get() + peers.iter().map(|p| p.down.get()).sum::<f64>();
@@ -905,7 +1002,8 @@ fn row_left(
     );
 }
 
-fn viewer_row(ui: &mut Ui, v: &ViewerRow) {
+/// A viewer as the host sees it; `live` shows backlog and drops instead of preloading.
+fn viewer_row(ui: &mut Ui, v: &ViewerRow, live: bool) {
     let connecting = v.link.is_none();
     let rect = row_frame(ui, 56.0, connecting);
     let painter = ui.painter();
@@ -939,7 +1037,7 @@ fn viewer_row(ui: &mut Ui, v: &ViewerRow) {
         );
         return;
     }
-    let preloading = v.progress < 100;
+    let preloading = !live && v.progress < 100;
     row_left(
         painter,
         rect,
@@ -947,7 +1045,9 @@ fn viewer_row(ui: &mut Ui, v: &ViewerRow) {
         (ACCENT_SOFT, &number, ACCENT_TEXT),
         (&label, TEXT),
         |p, r| {
-            if preloading {
+            if live {
+                live::backlog_line(p, r, v.live);
+            } else if preloading {
                 let bar = Rect::from_min_max(
                     pos2(r.left(), r.top() + 4.0),
                     pos2(mid_right, r.top() + 8.0),
@@ -1088,6 +1188,7 @@ impl eframe::App for App {
             .frame(frame)
             .show(ui, |ui| match &self.view {
                 View::Start => self.start_view(ui),
+                View::Pick { .. } => self.pick_view(ui),
                 View::Hosting { .. } => self.host_view(ui),
                 View::Joined { .. } => self.viewer_view(ui),
             });

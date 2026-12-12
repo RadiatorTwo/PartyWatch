@@ -2,7 +2,9 @@ use crate::code::RoomCode;
 use crate::ledger::Ledger;
 use crate::mpv::{Launch, Mpv};
 use crate::piece::{Bitmap, piece_count, piece_span};
-use crate::proto::{self, Ctl, Have, Info, Link, Need, Open, PieceStatus, Request, State};
+use crate::proto::{
+    self, Ctl, Have, Info, Kind, Link, LiveStatus, Need, Open, PieceStatus, Request, State,
+};
 use crate::serve::{self, Server, Store};
 use anyhow::{Context, Result};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
@@ -47,6 +49,15 @@ pub enum HostEvent {
         id: String,
         paused: bool,
     },
+    /// Live mode: the stream's status, with the viewer count filled in; sent on every change.
+    Live(LiveStatus),
+    /// Live mode: sent with every `Viewer` event. `backlog` is the media time queued for
+    /// the viewer, `drops` how often its queue was dropped to the next keyframe.
+    ViewerLive {
+        id: String,
+        backlog: Duration,
+        drops: u32,
+    },
 }
 
 /// Hosts `file` until mpv is closed or `stop` completes, then closes the connections
@@ -67,7 +78,10 @@ pub async fn run(
     let name = file
         .file_name()
         .map_or("video".into(), |n| n.to_string_lossy().into_owned());
-    let info = Info { name, size };
+    let info = Info {
+        name,
+        kind: Kind::File { size },
+    };
     let path = file.to_str().context("Dateipfad ist kein gültiges UTF-8")?;
 
     let code = RoomCode::random();
@@ -137,7 +151,12 @@ pub async fn run(
     Ok(())
 }
 
-async fn announce(ep: Endpoint, relay: bool, code: RoomCode, events: UnboundedSender<HostEvent>) {
+pub(crate) async fn announce(
+    ep: Endpoint,
+    relay: bool,
+    code: RoomCode,
+    events: UnboundedSender<HostEvent>,
+) {
     let published = relay && proto::wait_published(&ep, PUBLISH_BUDGET).await;
     let _ = events.send(HostEvent::Ready {
         code: code.to_string(),
@@ -161,11 +180,12 @@ impl Room {
         events: UnboundedSender<HostEvent>,
         requests: UnboundedSender<(String, Request)>,
     ) -> Room {
-        let ledger = Arc::new(Mutex::new(Ledger::new(piece_count(info.size))));
+        let size = file_size(&info);
+        let ledger = Arc::new(Mutex::new(Ledger::new(piece_count(size))));
         let bytes_sent = Arc::new(AtomicU64::new(0));
         let store = HostStore {
             file,
-            size: info.size,
+            size,
             ledger: ledger.clone(),
             bytes_sent: bytes_sent.clone(),
         };
@@ -208,6 +228,13 @@ struct Shared {
     server: Arc<Server>,
     /// Never sends, the host has every piece; it keeps the `Have` streams to viewers open.
     haves: broadcast::Sender<u32>,
+}
+
+fn file_size(info: &Info) -> u64 {
+    match info.kind {
+        Kind::File { size } => size,
+        Kind::Live => 0,
+    }
 }
 
 /// Serves pieces from the original file; the ledger decides who gets a prefetch piece.
@@ -328,7 +355,7 @@ async fn control(
         p.retain(|(p, _)| *p != id);
         p.push((id, addr));
     });
-    let full = Bitmap::full(piece_count(shared.info.size));
+    let full = Bitmap::full(piece_count(file_size(&shared.info)));
     let short = id.fmt_short().to_string();
     tokio::try_join!(
         send_ctl(send, id, shared),

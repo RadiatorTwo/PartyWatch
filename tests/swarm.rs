@@ -2,7 +2,7 @@ use iroh::{Endpoint, EndpointAddr};
 use partywatch::cache::{self, Cache};
 use partywatch::host::Room;
 use partywatch::piece::{PIECE_SIZE, piece_count, piece_span};
-use partywatch::proto::{self, ALPN, Ctl, Info, Open, State};
+use partywatch::proto::{self, ALPN, Ctl, Info, Kind, Open, State};
 use partywatch::swarm::{Swarm, SwarmEvent};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,7 +33,7 @@ async fn room(tag: &str) -> (PathBuf, Vec<u8>, Endpoint, Room, watch::Sender<Sta
     let (events, _) = mpsc::unbounded_channel();
     let info = Info {
         name: "film.bin".into(),
-        size: SIZE,
+        kind: Kind::File { size: SIZE },
     };
     let (requests, _) = mpsc::unbounded_channel();
     let room = Room::open(host.clone(), path, info, state, events, requests);
@@ -50,7 +50,7 @@ async fn join_viewer(host: EndpointAddr, dir: &Path) -> Viewer {
         .await
         .unwrap();
     let info: Info = proto::read_msg(&mut ctl).await.unwrap();
-    assert_eq!(info.size, SIZE);
+    assert_eq!(info.kind, Kind::File { size: SIZE });
     let (peers_tx, peers) = watch::channel(Vec::new());
     tokio::spawn(async move {
         let _send = send;

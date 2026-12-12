@@ -1,9 +1,10 @@
 use crate::cache::{self, Cache};
 use crate::code::JoinTarget;
+use crate::live::view;
 use crate::mpv::{Launch, Mpv};
 use crate::piece::{piece_at, piece_span};
 use crate::planner;
-use crate::proto::{self, Ctl, Info, Link, Open, Request, State};
+use crate::proto::{self, Ctl, Info, Kind, Link, LiveStatus, Open, Request, State};
 use crate::swarm::{Swarm, SwarmEvent};
 use anyhow::{Context, Result, bail};
 use axum::body::{Body, Bytes};
@@ -35,9 +36,10 @@ const UNREACHABLE: &str = "Host nicht erreichbar. Code prüfen, läuft der Host 
 
 #[derive(Debug, Clone)]
 pub enum ClientEvent {
-    /// Connected; `name` is the file the host plays.
+    /// Connected; `name` is the file the host plays, or the shared window if `live`.
     Connected {
         name: String,
+        live: bool,
     },
     /// Current path to the host and bytes exchanged with it, four times a second.
     Link(Option<Link>),
@@ -51,6 +53,12 @@ pub enum ClientEvent {
     /// Whether the host lets viewers pause; sent on every change.
     PauseAllowed(bool),
     HostEnded,
+    /// Live mode: the host's stream status, on every change.
+    Live(LiveStatus),
+    /// Live mode: seconds of media in mpv's buffer, twice a second.
+    Buffer(f64),
+    /// Live mode: how often the host dropped data for us so far, on every change.
+    Drops(u32),
 }
 
 /// Another viewer of the room, as seen from here.
@@ -107,9 +115,24 @@ pub async fn run(
     let (mut send, mut ctl) = conn.open_bi().await?;
     proto::write_msg(&mut send, &Open::Control { addr: ep.addr() }).await?;
     let info: Info = proto::read_msg(&mut ctl).await?;
-    let cache = cache::create(info.size)?;
+    let size = match info.kind {
+        Kind::File { size } => size,
+        Kind::Live => {
+            let _ = events.send(ClientEvent::Connected {
+                name: info.name.clone(),
+                live: true,
+            });
+            // The host reads nothing from us in live mode; `send` may finish.
+            drop(send);
+            let res = view::run_viewer(conn, ctl, info.name, mpv, events, stop).await;
+            ep.close().await;
+            return res;
+        }
+    };
+    let cache = cache::create(size)?;
     let _ = events.send(ClientEvent::Connected {
         name: info.name.clone(),
+        live: false,
     });
 
     let mut tasks = JoinSet::new();
@@ -135,6 +158,7 @@ pub async fn run(
                 Ctl::Peers(list) => {
                     peers_tx.send_replace(list);
                 }
+                Ctl::Live(_) | Ctl::Drops(_) => {}
             }
         }
     });
@@ -216,7 +240,7 @@ pub async fn run(
         // mpv knows the duration once the file is open; the urgent window follows the bitrate.
         if !windowed && let Ok(duration) = player.get_f64("duration").await {
             windowed = true;
-            let pieces = planner::window(info.size, duration);
+            let pieces = planner::window(size, duration);
             tracing::info!("urgent window: {pieces} pieces for {duration:.0} s");
             if let Some(swarm) = &*swarm.lock().unwrap() {
                 swarm.set_window(pieces);
